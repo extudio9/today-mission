@@ -1,4 +1,4 @@
-const CACHE_NAME = 'today-mission-v2.2.2';
+const CACHE_NAME = 'today-mission-v2.2.3';
 const ASSETS = [
   './',
   './index.html',
@@ -6,7 +6,9 @@ const ASSETS = [
   './store.js',
   './app.js',
   './manifest.json',
-  './avatar.html'
+  './avatar.html',
+  './icons/icon-192.png',
+  './icons/icon-512.png'
 ];
 
 self.addEventListener('install', (event) => {
