@@ -1,0 +1,880 @@
+/**
+ * store.js — 오늘의 미션 멀티 가정 · 다자녀 자기주도 저장·동기화·계산 모듈 (v2.1)
+ * - 첫 방문자는 빈 온보딩 화면에서 '+ 우리 집 만들기' 또는 '체험용 예시 불러오기' 또는 '기기 연결 코드'로 시작
+ * - Home(가정) 1 : N Kid(자녀), home_id 기준 완전 격리
+ * - 부모 코인 보정(bonus/cancel append-only), 기기 연결 코드 인코딩/디코딩 포함
+ */
+(function (global) {
+  'use strict';
+
+  const STORAGE_KEY = 'today_mission_state_v4';
+  const QUEUE_KEY = 'today_mission_queue_v4';
+  const LOCAL_PREF_KEY = 'today_mission_local_pref_v4';
+
+  const THEME_PRESETS = [
+    { name: '해바라기', color: '#F59E0B', soft: '#FEF3C7' },
+    { name: '민트숲', color: '#0D9488', soft: '#CCFBF1' },
+    { name: '인디고', color: '#4F46E5', soft: '#E0E7FF' },
+    { name: '코랄', color: '#E11D48', soft: '#FFE4E6' },
+    { name: '스카이', color: '#0284C7', soft: '#E0F2FE' },
+    { name: '포레스트', color: '#16A34A', soft: '#DCFCE7' }
+  ];
+
+  const STAGE_PRESETS = {
+    elem_low: {
+      label: '초등 저학년 (1~3)', grade: '초3', blocks_per_day: 3, min_minutes: 10,
+      board_mode: 'sticker20', min_label: '수학 1문제 또는 읽기 10분',
+      level_names: ['씨앗 탐험가', '별빛 도전자', '스티커 마스터'], is_young: true,
+      missions: [
+        { title: '수학 5문제', detail: '문제집 1쪽 또는 연산 연습', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '소리 내어 읽기', detail: '좋아하는 책 3쪽 읽기', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '영어 말하기', detail: '오늘의 문장 10분 연습', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat' }
+      ]
+    },
+    elem_high: {
+      label: '초등 고학년 (4~6)', grade: '초5', blocks_per_day: 4, min_minutes: 20,
+      board_mode: 'levelbar', min_label: '단원 문제 1세트 또는 독서 20분',
+      level_names: ['새싹 러너', '숲길 기록가', '주간 캡틴'], is_young: false,
+      missions: [
+        { title: '수학 개념·응용', detail: '오늘 단원 문제 1세트', minutes: 25, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '영어 문장 읽기', detail: '영어 지문 또는 원서 2쪽', minutes: 20, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '국어·사회·과학 정리', detail: '오늘 고른 과목 1단원 요약', minutes: 25, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '자유 독서', detail: '읽고 한 줄만 남기기', minutes: 20, coin: 1, days: 'mon,tue,wed,thu,fri,sat' }
+      ]
+    },
+    middle_high: {
+      label: '중·고등학생', grade: '중1', blocks_per_day: 4, min_minutes: 25,
+      board_mode: 'levelbar', min_label: '핵심 과목 25분 또는 요약 1쪽',
+      level_names: ['주니어 빌더', '시스템 설계자', '자기주도 마스터'], is_young: false,
+      missions: [
+        { title: '수학 집중 블록', detail: '핵심 유형 2세트 풀기', minutes: 40, coin: 1, days: 'mon,tue,wed,thu,fri' },
+        { title: '영어 어휘·독해', detail: '단어 + 지문 1개 정리', minutes: 30, coin: 1, days: 'mon,tue,wed,thu,fri' },
+        { title: '탐구·프로젝트', detail: '개인 관심 과제 집중', minutes: 40, coin: 1, days: 'mon,wed,fri,sat' },
+        { title: '자유 독서 20분', detail: '하루 마무리 독서', minutes: 20, coin: 1, days: 'mon,tue,wed,thu,fri,sat' }
+      ]
+    },
+    free: {
+      label: '자유·성인', grade: '자유', blocks_per_day: 3, min_minutes: 15,
+      board_mode: 'levelbar', min_label: '오늘 핵심 루틴 15분만 하기',
+      level_names: ['스타터', '꾸준러', '루틴 마스터'], is_young: false,
+      missions: [
+        { title: '핵심 집중 1', detail: '가장 중요한 일 25분', minutes: 25, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '핵심 집중 2', detail: '공부·운동·작업 중 선택', minutes: 25, coin: 1, days: 'mon,tue,wed,thu,fri,sat' },
+        { title: '독서·정리', detail: '하루 15분 기록', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat' }
+      ]
+    }
+  };
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function formatDateLocal(d) {
+    const dt = d instanceof Date ? d : new Date(d);
+    return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+  }
+
+  function formatDateTimeShort(iso) {
+    if (!iso) return '아직 없음';
+    const dt = new Date(iso);
+    if (isNaN(dt.getTime())) return '아직 없음';
+    const today = formatDateLocal(new Date());
+    const dateStr = formatDateLocal(dt);
+    const timeStr = `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+    if (dateStr === today) return `오늘 ${timeStr}`;
+    return `${dt.getMonth() + 1}/${dt.getDate()} ${timeStr}`;
+  }
+
+  function parseDateLocal(dateStr) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return new Date(y, m - 1, d, 0, 0, 0, 0);
+  }
+
+  function getWeekStartStr(dateObj) {
+    const d = dateObj instanceof Date ? new Date(dateObj) : parseDateLocal(dateObj);
+    const day = d.getDay();
+    const diff = day === 0 ? -6 : 1 - day;
+    d.setDate(d.getDate() + diff);
+    d.setHours(0, 0, 0, 0);
+    return formatDateLocal(d);
+  }
+
+  function getWeekRangeLabel(weekStartStr) {
+    const start = parseDateLocal(weekStartStr);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 6);
+    return `${start.getMonth() + 1}.${start.getDate()} ~ ${end.getMonth() + 1}.${end.getDate()}`;
+  }
+
+  function getDayKey(dateObj) {
+    const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+    return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][d.getDay()];
+  }
+
+  function isSaturday(dateObj) { return (dateObj instanceof Date ? dateObj : new Date(dateObj)).getDay() === 6; }
+  function isSunday(dateObj) { return (dateObj instanceof Date ? dateObj : new Date(dateObj)).getDay() === 0; }
+  function uid(prefix) { return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`; }
+
+  function lsGet(key, fallback) {
+    try { const raw = global.localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback; }
+    catch (e) { return fallback; }
+  }
+  function lsSet(key, value) {
+    try { global.localStorage.setItem(key, JSON.stringify(value)); return true; }
+    catch (e) { return false; }
+  }
+
+  function createEmptyState() {
+    return { home: [], kid: [], mission: [], day_card: [], coin: [], reward: [], week: [], review: [], buddy: [] };
+  }
+
+  function createDemoData() {
+    const now = new Date();
+    const weekStart = getWeekStartStr(now);
+    const nowIso = now.toISOString();
+    return {
+      home: [
+        { id: 'h_chaehoon', name: '채훈네', peer_group: 'hyunsoche', updated_at: nowIso },
+        { id: 'h_soye', name: '소예네', peer_group: 'hyunsoche', updated_at: nowIso },
+        { id: 'h_hyunwook', name: '현욱네', peer_group: 'hyunsoche', updated_at: nowIso }
+      ],
+      kid: [
+        {
+          id: 'k_chaehoon', home_id: 'h_chaehoon', name: '채훈', grade: '초3', avatar: '🦁',
+          color: '#F59E0B', color_soft: '#FEF3C7', blocks_per_day: 3, min_minutes: 10,
+          board_mode: 'sticker20', min_label: '수학 1문제 또는 읽기 10분',
+          level_names: ['씨앗 탐험가', '별빛 도전자', '스티커 마스터'], is_young: true, updated_at: nowIso
+        },
+        {
+          id: 'k_soye', home_id: 'h_soye', name: '소예', grade: '초5', avatar: '🦊',
+          color: '#0D9488', color_soft: '#CCFBF1', blocks_per_day: 4, min_minutes: 25,
+          board_mode: 'levelbar', min_label: '단원 문제 1세트 또는 독서 25분',
+          level_names: ['새싹 러너', '숲길 기록가', '주간 캡틴'], is_young: false, updated_at: nowIso
+        },
+        {
+          id: 'k_hyunwook', home_id: 'h_hyunwook', name: '현욱', grade: '중1', avatar: '🦉',
+          color: '#4F46E5', color_soft: '#E0E7FF', blocks_per_day: 5, min_minutes: 20,
+          board_mode: 'levelbar', min_label: '수학·영어 20분 또는 코드 한 줄',
+          level_names: ['주니어 빌더', '시스템 설계자', '앱 메이커'], is_young: false, updated_at: nowIso
+        }
+      ],
+      mission: [
+        { id: 'm_ch_1', home_id: 'h_chaehoon', kid_id: 'k_chaehoon', title: '수학 5문제', detail: 'EBS 단추+ 또는 문제집 1쪽', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 1, active: true, updated_at: nowIso },
+        { id: 'm_ch_2', home_id: 'h_chaehoon', kid_id: 'k_chaehoon', title: '소리 내어 읽기', detail: '좋아하는 책 3쪽 읽기', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 2, active: true, updated_at: nowIso },
+        { id: 'm_ch_3', home_id: 'h_chaehoon', kid_id: 'k_chaehoon', title: 'AI 펭톡 영어', detail: '오늘 말하기 미션 1개', minutes: 15, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 3, active: true, updated_at: nowIso },
+        { id: 'm_sy_1', home_id: 'h_soye', kid_id: 'k_soye', title: '수학 개념·응용', detail: 'EBS 단추+ 취약 단원 확인', minutes: 25, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 1, active: true, updated_at: nowIso },
+        { id: 'm_sy_2', home_id: 'h_soye', kid_id: 'k_soye', title: '영어 문장 읽기', detail: 'AI 펭톡 또는 원서 2쪽', minutes: 20, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 2, active: true, updated_at: nowIso },
+        { id: 'm_sy_3', home_id: 'h_soye', kid_id: 'k_soye', title: '국어·사회·과학 정리', detail: '오늘 고른 과목 1단원 요약', minutes: 25, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 3, active: true, updated_at: nowIso },
+        { id: 'm_sy_4', home_id: 'h_soye', kid_id: 'k_soye', title: '자유 독서', detail: '기록 한 줄만 남기기', minutes: 20, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 4, active: true, updated_at: nowIso },
+        { id: 'm_hw_1', home_id: 'h_hyunwook', kid_id: 'k_hyunwook', title: '중학 수학 40분', detail: '핵심 문제 2세트 풀기', minutes: 40, coin: 1, days: 'mon,tue,wed,thu,fri', sort: 1, active: true, updated_at: nowIso },
+        { id: 'm_hw_2', home_id: 'h_hyunwook', kid_id: 'k_hyunwook', title: '영어 30분', detail: '어휘 + 독해 지문 1개', minutes: 30, coin: 1, days: 'mon,tue,wed,thu,fri', sort: 2, active: true, updated_at: nowIso },
+        { id: 'm_hw_3', home_id: 'h_hyunwook', kid_id: 'k_hyunwook', title: '자유 독서 20분', detail: '취침 전이나 오전 마무리', minutes: 20, coin: 1, days: 'mon,tue,wed,thu,fri,sat', sort: 3, active: true, updated_at: nowIso },
+        { id: 'm_hw_4', home_id: 'h_hyunwook', kid_id: 'k_hyunwook', title: '현소채 앱 개발 1', detail: '오늘 목표 기능 1개 구현', minutes: 60, coin: 1, days: 'mon,wed,fri,sat', sort: 4, active: true, updated_at: nowIso },
+        { id: 'm_hw_5', home_id: 'h_hyunwook', kid_id: 'k_hyunwook', title: 'Roblox 좀비게임 개발', detail: '화·목 전용 개발 블록', minutes: 60, coin: 1, days: 'tue,thu', sort: 4, active: true, updated_at: nowIso }
+      ],
+      reward: [
+        { id: 'r_ch_1', home_id: 'h_chaehoon', target_kid_id: 'all', name: '스티커 팩 1장', price: 3, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso },
+        { id: 'r_ch_2', home_id: 'h_chaehoon', target_kid_id: 'all', name: '좋아하는 간식 고르기', price: 4, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso },
+        { id: 'r_sy_1', home_id: 'h_soye', target_kid_id: 'all', name: '좋아하는 간식 고르기', price: 4, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso },
+        { id: 'r_sy_2', home_id: 'h_soye', target_kid_id: 'all', name: '저녁 메뉴 선택권', price: 6, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso },
+        { id: 'r_hw_1', home_id: 'h_hyunwook', target_kid_id: 'all', name: '게임 시간 30분 추가', price: 6, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso },
+        { id: 'r_hw_2', home_id: 'h_hyunwook', target_kid_id: 'all', name: '개발·문구 소품 5천원권', price: 15, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso }
+      ],
+      week: [
+        { id: `w_${weekStart}_h_chaehoon`, week_id: weekStart, home_id: 'h_chaehoon', start_date: weekStart, goal: 12, reward_text: '토요일 주말 나들이 · 간식', weekly_reward_cap: 2, updated_at: nowIso },
+        { id: `w_${weekStart}_h_soye`, week_id: weekStart, home_id: 'h_soye', start_date: weekStart, goal: 16, reward_text: '토요일 저녁 영화 + 팝콘', weekly_reward_cap: 2, updated_at: nowIso },
+        { id: `w_${weekStart}_h_hyunwook`, week_id: weekStart, home_id: 'h_hyunwook', start_date: weekStart, goal: 20, reward_text: '토요일 원하는 저녁 메뉴', weekly_reward_cap: 2, updated_at: nowIso }
+      ]
+    };
+  }
+
+  function createDefaultHomePref() {
+    return {
+      familyCode: '',
+      scriptUrl: '',
+      parentPin: '',
+      deviceName: '우리 집 기기',
+      lastSyncAt: '',
+      lastSyncError: '',
+      syncFailSince: '',
+      marketTestMode: false,
+      showCampfire: true,
+      soundEnabled: true
+    };
+  }
+
+  function createDefaultLocalPref() {
+    return { lockedHomeId: '', lastKidId: '', homes: {} };
+  }
+
+  let state = null;
+  let queue = [];
+  let localPref = null;
+  let syncingMap = {};
+
+  function load() {
+    const saved = lsGet(STORAGE_KEY, null);
+    state = saved && Array.isArray(saved.home) ? saved : createEmptyState();
+    ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
+      if (!Array.isArray(state[t])) state[t] = [];
+    });
+    queue = lsGet(QUEUE_KEY, []);
+
+    const rawPref = lsGet(LOCAL_PREF_KEY, null);
+    localPref = createDefaultLocalPref();
+    if (rawPref) {
+      localPref.lockedHomeId = rawPref.lockedHomeId || '';
+      localPref.lastKidId = rawPref.lastKidId || '';
+      if (rawPref.homes && typeof rawPref.homes === 'object') {
+        Object.keys(rawPref.homes).forEach((hid) => {
+          localPref.homes[hid] = Object.assign(createDefaultHomePref(), rawPref.homes[hid]);
+        });
+      }
+    }
+
+    state.home.forEach((h) => ensureCurrentWeek(h.id));
+    saveLocalOnly();
+    return state;
+  }
+
+  function loadDemoHomes() {
+    const demo = createDemoData();
+    ['home', 'kid', 'mission', 'reward', 'week'].forEach((t) => {
+      mergeRecords(t, demo[t], null);
+    });
+    saveLocalOnly();
+    return state.home;
+  }
+
+  function saveLocalOnly() {
+    lsSet(STORAGE_KEY, state);
+    lsSet(QUEUE_KEY, queue);
+    lsSet(LOCAL_PREF_KEY, localPref);
+  }
+
+  function getState() { if (!state) load(); return state; }
+  function getLocalPref() { if (!localPref) load(); return localPref; }
+
+  function getHomePref(homeId) {
+    const pref = getLocalPref();
+    if (!pref.homes[homeId]) pref.homes[homeId] = createDefaultHomePref();
+    return pref.homes[homeId];
+  }
+
+  function updateLocalPref(patch) {
+    localPref = Object.assign(getLocalPref(), patch);
+    saveLocalOnly();
+    return localPref;
+  }
+
+  function updateHomePref(homeId, patch) {
+    const hp = getHomePref(homeId);
+    Object.assign(hp, patch);
+    saveLocalOnly();
+    return hp;
+  }
+
+  function getHome(homeId) { return getState().home.find((h) => h.id === homeId) || null; }
+  function getKid(kidId) { return getState().kid.find((k) => k.id === kidId) || null; }
+  function getHomeKids(homeId) { return getState().kid.filter((k) => k.home_id === homeId); }
+
+  function save(changedRecords, homeId) {
+    if (Array.isArray(changedRecords) && changedRecords.length) {
+      changedRecords.forEach((entry) => {
+        if (!entry || !entry.table || !entry.row || !entry.row.id) return;
+        const hid = homeId || entry.row.home_id || (entry.table === 'home' ? entry.row.id : '');
+        if (!hid) return;
+        const idx = queue.findIndex((q) => q.home_id === hid && q.table === entry.table && q.row.id === entry.row.id);
+        const queuedItem = {
+          queue_id: uid('q'), home_id: hid, table: entry.table,
+          row: JSON.parse(JSON.stringify(entry.row)), queued_at: new Date().toISOString()
+        };
+        if (idx >= 0 && entry.table !== 'coin') queue[idx] = queuedItem;
+        else queue.push(queuedItem);
+      });
+    }
+    saveLocalOnly();
+    if (homeId && canSync(homeId)) {
+      setTimeout(() => { sync(homeId).catch(() => {}); }, 150);
+    }
+  }
+
+  function addKidToHome(homeId, opts) {
+    const stage = STAGE_PRESETS[opts.stage || 'elem_low'] || STAGE_PRESETS.elem_low;
+    const theme = THEME_PRESETS.find((t) => t.color === opts.color) || THEME_PRESETS[0];
+    const nowIso = new Date().toISOString();
+    const kidId = uid('k');
+    const kidRow = {
+      id: kidId, home_id: homeId,
+      name: (opts.name || '아이').trim(),
+      grade: (opts.grade || stage.grade).trim(),
+      avatar: opts.avatar || '🌟',
+      color: theme.color, color_soft: theme.soft,
+      blocks_per_day: Number(opts.blocks_per_day) || stage.blocks_per_day,
+      min_minutes: Number(opts.min_minutes) || stage.min_minutes,
+      board_mode: opts.board_mode || stage.board_mode,
+      min_label: (opts.min_label || stage.min_label).trim(),
+      level_names: stage.level_names.slice(),
+      is_young: stage.is_young, updated_at: nowIso
+    };
+    state.kid.push(kidRow);
+
+    const changed = [{ table: 'kid', row: kidRow }];
+    stage.missions.forEach((m, idx) => {
+      const mRow = {
+        id: uid('m'), home_id: homeId, kid_id: kidId,
+        title: m.title, detail: m.detail, minutes: m.minutes, coin: m.coin,
+        days: m.days, sort: idx + 1, active: true, updated_at: nowIso
+      };
+      state.mission.push(mRow);
+      changed.push({ table: 'mission', row: mRow });
+    });
+
+    const wk = ensureCurrentWeek(homeId);
+    if (getHomeKids(homeId).length > 1) {
+      wk.goal = (Number(wk.goal) || 12) + kidRow.blocks_per_day * 4;
+      wk.updated_at = nowIso;
+      changed.push({ table: 'week', row: wk });
+    }
+
+    save(changed, homeId);
+    return kidRow;
+  }
+
+  function createHome(opts) {
+    const nowIso = new Date().toISOString();
+    const homeId = uid('h');
+    const childName = (opts.childName || '아이').trim();
+    const homeName = (opts.homeName || `${childName}네`).trim();
+    const homeRow = { id: homeId, name: homeName, peer_group: '', updated_at: nowIso };
+    state.home.push(homeRow);
+
+    const weekStart = getWeekStartStr(new Date());
+    const stage = STAGE_PRESETS[opts.stage || 'elem_low'] || STAGE_PRESETS.elem_low;
+    const wkRow = {
+      id: `w_${weekStart}_${homeId}`, week_id: weekStart, home_id: homeId,
+      start_date: weekStart, goal: stage.blocks_per_day * 4,
+      reward_text: '주말 우리 집 가족 보상', weekly_reward_cap: 2, updated_at: nowIso
+    };
+    state.week.push(wkRow);
+
+    const defaultRewards = [
+      { name: '좋아하는 간식 고르기', price: 4 },
+      { name: '게임·자유 시간 30분', price: 6 },
+      { name: '저녁 메뉴 선택권', price: 8 }
+    ].map((r) => {
+      const row = {
+        id: uid('r'), home_id: homeId, target_kid_id: 'all',
+        name: r.name, price: r.price, status: 'open',
+        requested_by: '', requested_at: '', approved_at: '', updated_at: nowIso
+      };
+      state.reward.push(row);
+      return { table: 'reward', row };
+    });
+
+    const prefPatch = { deviceName: `${homeName} 기기` };
+    if (opts.parentPin && /^\d{4}$/.test(opts.parentPin)) prefPatch.parentPin = opts.parentPin;
+    updateHomePref(homeId, prefPatch);
+
+    save([{ table: 'home', row: homeRow }, { table: 'week', row: wkRow }, ...defaultRewards], homeId);
+
+    const firstKid = addKidToHome(homeId, {
+      name: childName, grade: opts.grade || stage.grade, stage: opts.stage || 'elem_low',
+      avatar: opts.avatar || '🌟', color: opts.color || THEME_PRESETS[0].color
+    });
+
+    return { home: homeRow, kid: firstKid };
+  }
+
+  function deleteKidFromHome(homeId, kidId) {
+    if (getHomeKids(homeId).length <= 1) return { ok: false, reason: '가정에는 최소 1명의 자녀가 있어야 해요.' };
+    state.kid = state.kid.filter((k) => !(k.home_id === homeId && k.id === kidId));
+    state.mission = state.mission.filter((m) => !(m.home_id === homeId && m.kid_id === kidId));
+    state.day_card = state.day_card.filter((c) => !(c.home_id === homeId && c.kid_id === kidId));
+    state.coin = state.coin.filter((c) => !(c.home_id === homeId && c.kid_id === kidId));
+    state.review = state.review.filter((rv) => !(rv.home_id === homeId && rv.kid_id === kidId));
+    state.buddy = state.buddy.filter((b) => !(b.home_id === homeId && b.kid_id === kidId));
+    if (localPref.lastKidId === kidId) localPref.lastKidId = '';
+    saveLocalOnly();
+    return { ok: true };
+  }
+
+  function deleteHome(homeId) {
+    state.home = state.home.filter((h) => h.id !== homeId);
+    ['kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
+      state[t] = state[t].filter((r) => r.home_id !== homeId);
+    });
+    queue = queue.filter((q) => q.home_id !== homeId);
+    delete localPref.homes[homeId];
+    if (localPref.lockedHomeId === homeId) localPref.lockedHomeId = '';
+    saveLocalOnly();
+    return { ok: true };
+  }
+
+  // ---- 새 기기 3초 연결 코드 (UTF-8 안전 Base64) ----
+  function encodePairCode(homeId) {
+    const home = getHome(homeId);
+    if (!home) throw new Error('가정을 찾을 수 없습니다.');
+    const hp = getHomePref(homeId);
+    const payload = {
+      v: 2,
+      home,
+      kids: getHomeKids(homeId),
+      missions: state.mission.filter((m) => m.home_id === homeId),
+      rewards: state.reward.filter((r) => r.home_id === homeId),
+      week: ensureCurrentWeek(homeId),
+      buddies: (state.buddy || []).filter((b) => b.home_id === homeId),
+      pref: {
+        familyCode: hp.familyCode || '',
+        scriptUrl: hp.scriptUrl || '',
+        parentPin: hp.parentPin || '',
+        showCampfire: hp.showCampfire !== false
+      }
+    };
+    const json = JSON.stringify(payload);
+    const bytes = new TextEncoder().encode(json);
+    let bin = '';
+    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    return 'TM2-' + btoa(bin);
+  }
+
+  function applyPairCode(codeText) {
+    const clean = String(codeText || '').trim();
+    if (!clean.startsWith('TM2-')) throw new Error('올바른 기기 연결 코드가 아닙니다.');
+    const bin = atob(clean.slice(4));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const payload = JSON.parse(new TextDecoder().decode(bytes));
+    if (!payload || !payload.home || !payload.home.id) throw new Error('연결 코드 데이터가 손상되었습니다.');
+
+    const homeId = payload.home.id;
+    mergeRecords('home', [payload.home], homeId);
+    if (Array.isArray(payload.kids)) mergeRecords('kid', payload.kids, homeId);
+    if (Array.isArray(payload.missions)) mergeRecords('mission', payload.missions, homeId);
+    if (Array.isArray(payload.rewards)) mergeRecords('reward', payload.rewards, homeId);
+    if (payload.week) mergeRecords('week', [payload.week], homeId);
+    if (Array.isArray(payload.buddies)) mergeRecords('buddy', payload.buddies, homeId);
+
+    if (payload.pref) {
+      updateHomePref(homeId, {
+        familyCode: payload.pref.familyCode || '',
+        scriptUrl: payload.pref.scriptUrl || '',
+        parentPin: payload.pref.parentPin || '',
+        showCampfire: payload.pref.showCampfire !== false,
+        deviceName: `${payload.home.name} 기기`
+      });
+    }
+    saveLocalOnly();
+    return payload.home;
+  }
+
+  function canSync(homeId) {
+    if (!homeId) return false;
+    const hp = getHomePref(homeId);
+    return Boolean(hp && hp.scriptUrl && hp.scriptUrl.startsWith('https://') && hp.familyCode && hp.familyCode.trim().length > 0);
+  }
+
+  function getSyncStatus(homeId) {
+    const hp = homeId ? getHomePref(homeId) : createDefaultHomePref();
+    const pending = homeId ? queue.filter((q) => q.home_id === homeId).length : queue.length;
+    const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    const configured = homeId ? canSync(homeId) : false;
+    let level = 'ok';
+    if (!configured) level = 'local';
+    else if (!online || pending > 0) level = 'pending';
+    if (hp.syncFailSince) {
+      const days = (Date.now() - new Date(hp.syncFailSince).getTime()) / (1000 * 60 * 60 * 24);
+      if (days >= 3) level = 'warn';
+    }
+    return {
+      level, configured, online, pending,
+      lastSyncAt: hp.lastSyncAt, lastSyncError: hp.lastSyncError,
+      isSyncing: Boolean(syncingMap[homeId])
+    };
+  }
+
+  const CARD_STATUS_RANK = { planned: 0, running: 1, skipped: 2, done: 3 };
+
+  function mergeRecords(table, incomingRows, homeId) {
+    if (!Array.isArray(incomingRows) || !incomingRows.length) return 0;
+    if (!state[table]) state[table] = [];
+    const list = state[table];
+    let merged = 0;
+
+    incomingRows.forEach((row) => {
+      if (!row || !row.id) return;
+      if (homeId) {
+        const owner = table === 'home' ? row.id : row.home_id;
+        if (owner !== homeId) return;
+      }
+      const idx = list.findIndex((x) => x.id === row.id);
+      if (idx === -1) { list.push(row); merged++; return; }
+      if (table === 'coin') return;
+      const existing = list[idx];
+      if (table === 'day_card') {
+        const rankIn = CARD_STATUS_RANK[row.status] ?? 0;
+        const rankEx = CARD_STATUS_RANK[existing.status] ?? 0;
+        if (rankIn > rankEx || (rankIn === rankEx && (row.updated_at || '') > (existing.updated_at || ''))) {
+          list[idx] = Object.assign({}, existing, row); merged++;
+        }
+        return;
+      }
+      if ((row.updated_at || '') >= (existing.updated_at || '')) {
+        list[idx] = Object.assign({}, existing, row); merged++;
+      }
+    });
+    return merged;
+  }
+
+  async function sync(homeId) {
+    if (!homeId || !canSync(homeId) || syncingMap[homeId]) return { ok: false, skipped: true, status: getSyncStatus(homeId) };
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return { ok: false, offline: true, status: getSyncStatus(homeId) };
+
+    syncingMap[homeId] = true;
+    const hp = getHomePref(homeId);
+    const url = hp.scriptUrl.trim();
+    const code = hp.familyCode.trim();
+
+    try {
+      const homeQueue = queue.filter((q) => q.home_id === homeId);
+      if (homeQueue.length > 0) {
+        const pushRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'push', home_id: homeId, code,
+            device: hp.deviceName || '우리 집 기기',
+            items: homeQueue.map((b) => ({ table: b.table, row: b.row }))
+          })
+        });
+        if (!pushRes.ok) throw new Error(`push HTTP ${pushRes.status}`);
+        const pushJson = await pushRes.json();
+        if (!pushJson.ok) throw new Error(pushJson.error || 'push failed');
+        const sentIds = new Set(homeQueue.map((b) => b.queue_id));
+        queue = queue.filter((q) => !sentIds.has(q.queue_id));
+      }
+
+      const sinceParam = hp.lastSyncAt ? `&since=${encodeURIComponent(hp.lastSyncAt)}` : '';
+      const pullUrl = `${url}${url.includes('?') ? '&' : '?'}action=pull&home_id=${encodeURIComponent(homeId)}&code=${encodeURIComponent(code)}${sinceParam}`;
+      const pullRes = await fetch(pullUrl, { method: 'GET' });
+      if (!pullRes.ok) throw new Error(`pull HTTP ${pullRes.status}`);
+      const pullJson = await pullRes.json();
+      if (!pullJson.ok) throw new Error(pullJson.error || 'pull failed');
+
+      if (pullJson.data && typeof pullJson.data === 'object') {
+        ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
+          if (Array.isArray(pullJson.data[t])) mergeRecords(t, pullJson.data[t], homeId);
+        });
+      }
+
+      hp.lastSyncAt = pullJson.serverTime || new Date().toISOString();
+      hp.lastSyncError = '';
+      hp.syncFailSince = '';
+      saveLocalOnly();
+      syncingMap[homeId] = false;
+      return { ok: true, status: getSyncStatus(homeId) };
+    } catch (err) {
+      hp.lastSyncError = String(err && err.message ? err.message : '동기화 실패');
+      if (!hp.syncFailSince) hp.syncFailSince = new Date().toISOString();
+      saveLocalOnly();
+      syncingMap[homeId] = false;
+      return { ok: false, error: hp.lastSyncError, status: getSyncStatus(homeId) };
+    }
+  }
+
+  function ensureCurrentWeek(homeId) {
+    const weekStart = getWeekStartStr(new Date());
+    let wk = state.week.find((w) => w.week_id === weekStart && w.home_id === homeId);
+    if (!wk) {
+      const kids = getHomeKids(homeId);
+      const sumBlocks = kids.reduce((s, k) => s + (Number(k.blocks_per_day) || 3), 0) || 3;
+      wk = {
+        id: `w_${weekStart}_${homeId}`, week_id: weekStart, home_id: homeId,
+        start_date: weekStart, goal: sumBlocks * 4,
+        reward_text: '주말 우리 집 보상', weekly_reward_cap: 2,
+        updated_at: new Date().toISOString()
+      };
+      state.week.push(wk);
+    }
+    return wk;
+  }
+
+  function ensureTodayCards(kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return [];
+    const today = formatDateLocal(new Date());
+    const dayKey = getDayKey(new Date());
+    if (dayKey === 'sun') return [];
+
+    const existing = state.day_card.filter((c) => c.kid_id === kidId && c.date === today);
+    if (existing.length > 0) return existing.sort((a, b) => (a.slot || 0) - (b.slot || 0));
+
+    const templates = state.mission
+      .filter((m) => m.kid_id === kidId && m.active && String(m.days || '').includes(dayKey))
+      .sort((a, b) => (a.sort || 0) - (b.sort || 0));
+
+    const nowIso = new Date().toISOString();
+    const created = templates.map((m, i) => ({
+      id: `dc_${today}_${kidId}_${m.id}`, home_id: kid.home_id, kid_id: kidId,
+      date: today, slot: i + 1, mission_id: m.id,
+      title: m.title, detail: m.detail || '', minutes: Number(m.minutes) || 15, coin_value: Number(m.coin) || 1,
+      status: 'planned', started_at: '', paused_ms: 0, paused_at: '', ended_at: '',
+      flipped: false, updated_at: nowIso
+    }));
+
+    if (created.length > 0) {
+      state.day_card.push(...created);
+      save(created.map((row) => ({ table: 'day_card', row })), kid.home_id);
+    }
+    return created;
+  }
+
+  // ---- 계산 함수 ----
+  function getCoinBalance(kidId) {
+    return getState().coin.filter((c) => c.kid_id === kidId).reduce((s, c) => s + (Number(c.delta) || 0), 0);
+  }
+
+  function getTodayCoins(kidId) {
+    const today = formatDateLocal(new Date());
+    return getState().coin
+      .filter((c) => c.kid_id === kidId && c.kind !== 'spend' && formatDateLocal(c.created_at) === today)
+      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
+  }
+
+  function getWeekCoins(kidId, weekStartStr) {
+    const start = weekStartStr || getWeekStartStr(new Date());
+    const startDt = parseDateLocal(start).getTime();
+    const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
+    const total = getState().coin
+      .filter((c) => {
+        if (c.kid_id !== kidId || c.kind === 'spend') return false;
+        const t = new Date(c.created_at).getTime();
+        return t >= startDt && t < endDt;
+      })
+      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
+    return Math.max(0, total);
+  }
+
+  function getHomeWeekTotal(homeId, weekStartStr) {
+    const start = weekStartStr || getWeekStartStr(new Date());
+    const startDt = parseDateLocal(start).getTime();
+    const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
+    const total = getState().coin
+      .filter((c) => {
+        if (c.home_id !== homeId || c.kind === 'spend') return false;
+        const t = new Date(c.created_at).getTime();
+        return t >= startDt && t < endDt;
+      })
+      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
+    return Math.max(0, total);
+  }
+
+  function getActiveDaysInWeek(kidId, weekStartStr) {
+    const start = weekStartStr || getWeekStartStr(new Date());
+    const startDt = parseDateLocal(start).getTime();
+    const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
+    const days = new Set();
+    getState().coin.forEach((c) => {
+      if (c.kid_id !== kidId || Number(c.delta) <= 0) return;
+      if (c.kind !== 'block' && c.kind !== 'minimum') return;
+      const t = new Date(c.created_at).getTime();
+      if (t >= startDt && t < endDt) days.add(formatDateLocal(new Date(t)));
+    });
+    return days.size;
+  }
+
+  function getKidLevel(kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return { level: 0, name: '출발선', pct: 0, earned: 0, goal: 12 };
+    const earned = getWeekCoins(kidId);
+    const goal = Math.max(1, (Number(kid.blocks_per_day) || 3) * 4);
+    const pct = Math.min(100, Math.round((earned / goal) * 100));
+    let level = 0;
+    if (pct >= 100) level = 3;
+    else if (pct >= 70) level = 2;
+    else if (pct >= 40) level = 1;
+    const names = Array.isArray(kid.level_names) && kid.level_names.length >= 3 ? kid.level_names : ['씨앗', '성장', '마스터'];
+    return { level, name: level === 0 ? '출발선' : names[level - 1], pct, earned, goal };
+  }
+
+  function getTodayMinimumDone(kidId) {
+    const today = formatDateLocal(new Date());
+    return getState().coin.some(
+      (c) => c.kid_id === kidId && (c.kind === 'minimum' || c.kind === 'block') && Number(c.delta) > 0 && formatDateLocal(c.created_at) === today
+    );
+  }
+
+  function getWeeklyRewardRequestCount(kidId) {
+    const start = getWeekStartStr(new Date());
+    const startDt = parseDateLocal(start).getTime();
+    const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
+    return getState().reward.filter((r) => {
+      if (r.requested_by !== kidId || !r.requested_at) return false;
+      const t = new Date(r.requested_at).getTime();
+      return t >= startDt && t < endDt && (r.status === 'requested' || r.status === 'approved' || r.status === 'redeemed');
+    }).length;
+  }
+
+  // 부모 코인 보정 (append-only: bonus +1 또는 cancel -1)
+  function appendParentCoin(homeId, kidId, kind, delta, note) {
+    const hp = getHomePref(homeId);
+    const row = {
+      id: uid('coin'),
+      home_id: homeId,
+      kid_id: kidId,
+      created_at: new Date().toISOString(),
+      kind: kind === 'cancel' ? 'cancel' : 'bonus',
+      delta: Number(delta),
+      ref_id: 'parent_adjust',
+      note: (note || (kind === 'cancel' ? '부모 취소 보정' : '부모 보너스')).trim(),
+      device: hp.deviceName || '부모 기기'
+    };
+    state.coin.push(row);
+    save([{ table: 'coin', row }], homeId);
+    return row;
+  }
+
+  function updateCard(cardId, patch) {
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card) return null;
+    Object.assign(card, patch, { updated_at: new Date().toISOString() });
+    save([{ table: 'day_card', row: card }], card.home_id);
+    return card;
+  }
+
+  function completeCard(cardId) {
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card || card.status === 'done') return null;
+    const nowIso = new Date().toISOString();
+    card.status = 'done'; card.flipped = true; card.ended_at = nowIso; card.paused_at = ''; card.updated_at = nowIso;
+    const hp = getHomePref(card.home_id);
+    const coinRow = {
+      id: `coin_dc_${card.id}`, home_id: card.home_id, kid_id: card.kid_id,
+      created_at: nowIso, kind: 'block', delta: Number(card.coin_value) || 1,
+      ref_id: card.id, note: card.title, device: hp.deviceName || '우리 집 기기'
+    };
+    if (!state.coin.some((c) => c.id === coinRow.id)) {
+      state.coin.push(coinRow);
+      save([{ table: 'day_card', row: card }, { table: 'coin', row: coinRow }], card.home_id);
+    } else {
+      save([{ table: 'day_card', row: card }], card.home_id);
+    }
+    return { card, coin: coinRow };
+  }
+
+  function completeMinimum(kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return null;
+    const today = formatDateLocal(new Date());
+    const minCoinId = `coin_min_${today}_${kidId}`;
+    if (state.coin.some((c) => c.id === minCoinId)) return { already: true };
+    const hp = getHomePref(kid.home_id);
+    const row = {
+      id: minCoinId, home_id: kid.home_id, kid_id: kidId,
+      created_at: new Date().toISOString(), kind: 'minimum', delta: 1,
+      ref_id: `min_${today}`, note: `최소선 (${kid.min_minutes}분)`, device: hp.deviceName || '우리 집 기기'
+    };
+    state.coin.push(row);
+    save([{ table: 'coin', row }], kid.home_id);
+    return { already: false, coin: row };
+  }
+
+  function requestReward(rewardId, kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: '프로필을 찾지 못했어요.' };
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === kid.home_id);
+    if (!reward || reward.status !== 'open') return { ok: false, reason: '이미 신청되었거나 열려 있지 않아요.' };
+    if (reward.target_kid_id && reward.target_kid_id !== 'all' && reward.target_kid_id !== kidId) {
+      return { ok: false, reason: '다른 자녀 전용 물건이에요.' };
+    }
+    if (getCoinBalance(kidId) < Number(reward.price)) return { ok: false, reason: '코인이 아직 조금 부족해.' };
+    const wk = ensureCurrentWeek(kid.home_id);
+    const cap = Number(wk.weekly_reward_cap) || 2;
+    if (getWeeklyRewardRequestCount(kidId) >= cap) return { ok: false, reason: `이번 주 신청 상한(${cap}건)을 다 썼어.` };
+
+    const nowIso = new Date().toISOString();
+    reward.status = 'requested'; reward.requested_by = kidId; reward.requested_at = nowIso; reward.updated_at = nowIso;
+    save([{ table: 'reward', row: reward }], kid.home_id);
+    return { ok: true, reward };
+  }
+
+  function approveReward(rewardId, homeId) {
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
+    if (!reward || reward.status !== 'requested') return null;
+    const nowIso = new Date().toISOString();
+    reward.status = 'approved'; reward.approved_at = nowIso; reward.updated_at = nowIso;
+    const hp = getHomePref(homeId);
+    const spendCoin = {
+      id: `coin_spend_${reward.id}_${Date.now().toString(36)}`,
+      home_id: homeId, kid_id: reward.requested_by, created_at: nowIso,
+      kind: 'spend', delta: -Math.abs(Number(reward.price) || 0),
+      ref_id: reward.id, note: `마켓: ${reward.name}`, device: hp.deviceName || '부모 기기'
+    };
+    state.coin.push(spendCoin);
+    save([{ table: 'reward', row: reward }, { table: 'coin', row: spendCoin }], homeId);
+    return reward;
+  }
+
+  function holdReward(rewardId, homeId) {
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
+    if (!reward) return null;
+    reward.status = 'open'; reward.requested_by = ''; reward.requested_at = ''; reward.updated_at = new Date().toISOString();
+    save([{ table: 'reward', row: reward }], homeId);
+    return reward;
+  }
+
+  function resetRewardForNextWeek(rewardId, homeId) {
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
+    if (!reward) return null;
+    reward.status = 'open'; reward.requested_by = ''; reward.requested_at = ''; reward.approved_at = ''; reward.updated_at = new Date().toISOString();
+    save([{ table: 'reward', row: reward }], homeId);
+    return reward;
+  }
+
+  function exportBackupJson(homeId) {
+    const st = getState();
+    const scoped = {
+      home: st.home.filter((h) => h.id === homeId),
+      kid: st.kid.filter((k) => k.home_id === homeId),
+      mission: st.mission.filter((m) => m.home_id === homeId),
+      day_card: st.day_card.filter((c) => c.home_id === homeId),
+      coin: st.coin.filter((c) => c.home_id === homeId),
+      reward: st.reward.filter((r) => r.home_id === homeId),
+      week: st.week.filter((w) => w.home_id === homeId),
+      review: st.review.filter((rv) => rv.home_id === homeId),
+      buddy: (st.buddy || []).filter((b) => b.home_id === homeId)
+    };
+    const hp = getHomePref(homeId);
+    return JSON.stringify({
+      app: 'today-mission-pwa', version: '2.1-multi-home', home_id: homeId,
+      exported_at: new Date().toISOString(), device: hp.deviceName || '우리 집 기기', data: scoped
+    }, null, 2);
+  }
+
+  function importBackupJson(jsonText, homeId) {
+    const parsed = JSON.parse(jsonText);
+    const incoming = parsed && parsed.data ? parsed.data : parsed;
+    if (!incoming || typeof incoming !== 'object') throw new Error('올바른 백업 JSON 형식이 아닙니다.');
+    if (parsed && parsed.home_id && parsed.home_id !== homeId) throw new Error('다른 가정의 백업 파일은 가져올 수 없습니다.');
+    ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
+      if (Array.isArray(incoming[t])) mergeRecords(t, incoming[t], homeId);
+    });
+    saveLocalOnly();
+    return true;
+  }
+
+  global.MissionStore = {
+    THEME_PRESETS, STAGE_PRESETS,
+    load, loadDemoHomes, save, sync, getState,
+    getLocalPref, getHomePref, updateLocalPref, updateHomePref,
+    getHome, getKid, getHomeKids,
+    createHome, addKidToHome, deleteKidFromHome, deleteHome,
+    encodePairCode, applyPairCode,
+    getSyncStatus, canSync,
+    formatDateLocal, formatDateTimeShort, getWeekStartStr, getWeekRangeLabel,
+    isSaturday, isSunday, ensureCurrentWeek, ensureTodayCards, getTodayCards: ensureTodayCards,
+    getCoinBalance, getTodayCoins, getWeekCoins, getHomeWeekTotal,
+    getActiveDaysInWeek, getKidLevel, getTodayMinimumDone, getWeeklyRewardRequestCount,
+    appendParentCoin, updateCard, completeCard, completeMinimum,
+    requestReward, approveReward, holdReward, resetRewardForNextWeek,
+    exportBackupJson, importBackupJson, uid
+  };
+})(window);

@@ -1,0 +1,2354 @@
+/**
+ * app.js — 오늘의 미션 멀티 가정 · 다자녀 자기주도 웹앱 (v2.1)
+ * 5대 개선 포함:
+ * 1) 첫 방문 온보딩 화면 분리 (+우리 집 만들기 / 기기 연결 코드 / 체험 예시)
+ * 2) P2 미션 수정·삭제·요일(월~토) 체크박스 + 자녀 최소선/레벨 설정 수정
+ * 3) P1 부모 코인 보정(보너스 +1 / 취소 행 -1) & 최근 코인 원장 10건
+ * 4) K2 타이머 완료음(Web Audio API + 음소거 토글) & S1/K0 3초 기기 연결 코드
+ * 5) 부모 PIN 분실 시 가정 코드/초기화 확인으로 재설정
+ */
+(function () {
+  'use strict';
+
+  const S = window.MissionStore;
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 112;
+  const DAY_LIST = [
+    { key: 'mon', label: '월' },
+    { key: 'tue', label: '화' },
+    { key: 'wed', label: '수' },
+    { key: 'thu', label: '목' },
+    { key: 'fri', label: '금' },
+    { key: 'sat', label: '토' }
+  ];
+
+  let currentRoute = 'k0';
+  let activeKidId = null;
+  let activeParentHomeId = null;
+  let p2KidId = null;
+  let activeCardId = null;
+  let timerInterval = null;
+  let timerChimedForCard = null;
+
+  let reviewTimerInterval = null;
+  let reviewRemainingSec = 30 * 60;
+  let reviewRunning = false;
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function callKidName(name) {
+    if (!name) return '';
+    const ch = name.charCodeAt(name.length - 1);
+    if (ch >= 0xAC00 && ch <= 0xD7A3) return (ch - 0xAC00) % 28 !== 0 ? `${name}아` : `${name}야`;
+    return name;
+  }
+
+  function formatDaysKorean(daysStr) {
+    const set = new Set(String(daysStr || '').split(',').map((s) => s.trim()));
+    const labels = DAY_LIST.filter((d) => set.has(d.key)).map((d) => d.label);
+    return labels.length === 6 ? '월~토' : (labels.join('·') || '요일 미선택');
+  }
+
+  function copyTextSafe(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+    }
+    return Promise.resolve(fallbackCopy(text));
+  }
+
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) {}
+    ta.remove();
+  }
+
+  // Web Audio API 부드러운 타이머 완료 차임벨 (외부 오디오 파일 불필요)
+  function playTimerDoneChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const notes = [523.25, 659.25, 783.99]; // C5 - E5 - G5
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const start = ctx.currentTime + idx * 0.16;
+        gain.gain.setValueAtTime(0.001, start);
+        gain.gain.exponentialRampToValueAtTime(0.18, start + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, start + 0.55);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.6);
+      });
+    } catch (e) {}
+  }
+
+  // 격한 축하용 승전 팡파레 + 스파클 + 팝 효과음 (Web Audio API)
+  function playVictoryFanfare() {
+    try {
+      if (navigator.vibrate) navigator.vibrate([60, 35, 80, 35, 140]);
+    } catch (e) {}
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+
+      // 1) 힘찬 팡파레 멜로디 (C5 - E5 - G5 - C6! + G5 - C6! 웅장한 화음)
+      const melody = [
+        { f: 523.25, t: 0.00, d: 0.14, v: 0.22, type: 'triangle' },
+        { f: 659.25, t: 0.11, d: 0.14, v: 0.22, type: 'triangle' },
+        { f: 783.99, t: 0.22, d: 0.16, v: 0.24, type: 'triangle' },
+        { f: 1046.50, t: 0.34, d: 0.34, v: 0.26, type: 'triangle' },
+        { f: 783.99, t: 0.58, d: 0.14, v: 0.20, type: 'triangle' },
+        { f: 1046.50, t: 0.70, d: 0.65, v: 0.28, type: 'triangle' },
+        // 화음 받침 (C5 + E5 + G5)
+        { f: 523.25, t: 0.70, d: 0.62, v: 0.14, type: 'sine' },
+        { f: 659.25, t: 0.70, d: 0.62, v: 0.14, type: 'sine' },
+        { f: 783.99, t: 0.70, d: 0.62, v: 0.14, type: 'sine' },
+        // 반짝이 스파클 하이톤
+        { f: 1318.51, t: 0.86, d: 0.25, v: 0.13, type: 'sine' },
+        { f: 1567.98, t: 0.96, d: 0.30, v: 0.13, type: 'sine' },
+        { f: 2093.00, t: 1.06, d: 0.40, v: 0.11, type: 'sine' }
+      ];
+      melody.forEach((n) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = n.type;
+        osc.frequency.setValueAtTime(n.f, now + n.t);
+        gain.gain.setValueAtTime(0.001, now + n.t);
+        gain.gain.exponentialRampToValueAtTime(n.v, now + n.t + 0.025);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + n.t + n.d);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + n.t);
+        osc.stop(now + n.t + n.d + 0.05);
+      });
+
+      // 2) 폭죽 팡! 팝 노이즈 3연타
+      [0.05, 0.36, 0.72].forEach((offset) => {
+        const bufSize = Math.floor(ctx.sampleRate * 0.09);
+        const buf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < bufSize; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufSize * 0.28));
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.value = 1100;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.24, now + offset);
+        g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.09);
+        src.connect(filter);
+        filter.connect(g);
+        g.connect(ctx.destination);
+        src.start(now + offset);
+      });
+    } catch (e) {}
+  }
+
+  let celebRaf = null;
+  let celebCanvas = null;
+  let celebParticles = [];
+  let celebWaveTimers = [];
+
+  function spawnFireworkBurst(cx, cy, count) {
+    const palette = ['#F59E0B', '#EF4444', '#10B981', '#3B82F6', '#EC4899', '#8B5CF6', '#FACC15', '#22D3EE'];
+    const shapes = ['rect', 'circle', 'star'];
+    for (let i = 0; i < count; i++) {
+      const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
+      const speed = 3.2 + Math.random() * 8.6;
+      celebParticles.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 2.6,
+        size: 5 + Math.random() * 7,
+        color: palette[Math.floor(Math.random() * palette.length)],
+        shape: shapes[Math.floor(Math.random() * shapes.length)],
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 0.28,
+        alpha: 1,
+        decay: 0.009 + Math.random() * 0.011,
+        gravity: 0.16 + Math.random() * 0.06
+      });
+    }
+  }
+
+  function triggerExtraCelebrationBurst() {
+    if (!celebCanvas) startCelebrationFireworks();
+    const w = window.innerWidth || 400;
+    const h = window.innerHeight || 700;
+    spawnFireworkBurst(w * (0.2 + Math.random() * 0.6), h * (0.2 + Math.random() * 0.35), 70);
+    spawnFireworkBurst(w * (0.2 + Math.random() * 0.6), h * (0.25 + Math.random() * 0.35), 55);
+  }
+
+  function startCelebrationFireworks() {
+    stopCelebration();
+    const c = document.createElement('canvas');
+    c.className = 'celebration-canvas';
+    c.id = 'celebration-canvas';
+    document.body.appendChild(c);
+    celebCanvas = c;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    function resize() {
+      c.width = Math.floor((window.innerWidth || 400) * dpr);
+      c.height = Math.floor((window.innerHeight || 700) * dpr);
+    }
+    resize();
+
+    const ctx = c.getContext('2d');
+    const w = window.innerWidth || 400;
+    const h = window.innerHeight || 700;
+
+    // 3연속 대형 폭죽 웨이브!
+    spawnFireworkBurst(w * 0.5, h * 0.32, 95);
+    celebWaveTimers.push(setTimeout(() => spawnFireworkBurst(w * 0.22, h * 0.28, 75), 260));
+    celebWaveTimers.push(setTimeout(() => spawnFireworkBurst(w * 0.78, h * 0.28, 75), 520));
+    celebWaveTimers.push(setTimeout(() => spawnFireworkBurst(w * 0.5, h * 0.22, 85), 880));
+
+    function drawStar(g, r) {
+      g.beginPath();
+      for (let i = 0; i < 5; i++) {
+        const a1 = (i * 4 * Math.PI) / 5 - Math.PI / 2;
+        const x = Math.cos(a1) * r;
+        const y = Math.sin(a1) * r;
+        if (i === 0) g.moveTo(x, y);
+        else g.lineTo(x, y);
+      }
+      g.closePath();
+      g.fill();
+    }
+
+    function loop() {
+      if (!celebCanvas) return;
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, window.innerWidth || 400, window.innerHeight || 700);
+      for (let i = celebParticles.length - 1; i >= 0; i--) {
+        const p = celebParticles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vy += p.gravity;
+        p.vx *= 0.985;
+        p.rot += p.vrot;
+        p.alpha -= p.decay;
+        if (p.alpha <= 0 || p.y > (window.innerHeight || 700) + 40) {
+          celebParticles.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, p.alpha);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillStyle = p.color;
+        if (p.shape === 'circle') {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.55, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.shape === 'star') {
+          drawStar(ctx, p.size * 0.85);
+        } else {
+          ctx.fillRect(-p.size * 0.6, -p.size * 0.35, p.size * 1.2, p.size * 0.7);
+        }
+        ctx.restore();
+      }
+      ctx.restore();
+      celebRaf = requestAnimationFrame(loop);
+    }
+    celebRaf = requestAnimationFrame(loop);
+  }
+
+  function stopCelebration() {
+    celebWaveTimers.forEach((t) => clearTimeout(t));
+    celebWaveTimers = [];
+    if (celebRaf) {
+      cancelAnimationFrame(celebRaf);
+      celebRaf = null;
+    }
+    celebParticles = [];
+    if (celebCanvas) {
+      celebCanvas.remove();
+      celebCanvas = null;
+    }
+    const backdrop = document.getElementById('modal-backdrop');
+    if (backdrop) backdrop.classList.remove('celebration-mode');
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  function openModal(html) {
+    const backdrop = document.getElementById('modal-backdrop');
+    const card = document.getElementById('modal-card');
+    if (!backdrop || !card) return;
+    card.innerHTML = html;
+    backdrop.classList.add('show');
+  }
+
+  function closeModal() {
+    stopCelebration();
+    const backdrop = document.getElementById('modal-backdrop');
+    if (backdrop) backdrop.classList.remove('show');
+  }
+
+  function applyKidTheme(kid) {
+    const root = document.documentElement;
+    if (kid) {
+      root.style.setProperty('--accent', kid.color || '#4F46E5');
+      root.style.setProperty('--accent-soft', kid.color_soft || '#E0E7FF');
+      document.body.classList.toggle('kid-young', Boolean(kid.is_young));
+    } else {
+      root.style.setProperty('--accent', '#4F46E5');
+      root.style.setProperty('--accent-soft', '#E0E7FF');
+      document.body.classList.remove('kid-young');
+    }
+  }
+
+  function clearTimerLoop() {
+    if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+  }
+
+  function navigate(route) {
+    clearTimerLoop();
+    currentRoute = route;
+    if (location.hash !== `#/${route}`) location.hash = `#/${route}`;
+    render();
+  }
+
+  function showScreen(id) {
+    document.querySelectorAll('.screen').forEach((el) => {
+      el.classList.toggle('active', el.id === `screen-${id}`);
+    });
+  }
+
+  function renderCloudIcon(sync, calmMode) {
+    if (sync.level === 'ok') return `<span class="cloud-badge ok" title="동기화 완료">☁ ✓</span>`;
+    if (sync.level === 'local') return `<span class="cloud-badge local" title="이 기기에 저장됨">☁</span>`;
+    if (calmMode || sync.level === 'pending') return `<span class="cloud-badge pending" title="아직 보내는 중">☁</span>`;
+    return `<span class="cloud-badge pending" title="동기화 대기 ${sync.pending}건">☁ ${sync.pending}</span>`;
+  }
+
+  // ---- 상단 바 ----
+  function renderTopbar() {
+    const left = document.getElementById('topbar-left');
+    const right = document.getElementById('topbar-right');
+    const nav = document.getElementById('kid-nav');
+
+    const isKidScreen = ['k1', 'k2', 'k4', 'k5'].includes(currentRoute);
+    const isParentScreen = ['p1', 'p2', 'p3', 'p4', 's1'].includes(currentRoute);
+
+    nav.classList.toggle('show', ['k1', 'k4', 'k5'].includes(currentRoute));
+    document.querySelectorAll('.nav-tab').forEach((tab) => {
+      tab.classList.toggle('active', tab.dataset.nav === currentRoute);
+    });
+
+    if (currentRoute === 'k0') {
+      const pref = S.getLocalPref();
+      const lockedHome = pref.lockedHomeId ? S.getHome(pref.lockedHomeId) : null;
+      left.innerHTML = `<div class="topbar-meta"><span class="topbar-title">오늘의 미션</span><span class="topbar-sub">${lockedHome ? `${esc(lockedHome.name)} 전용 기기` : '우리 집 자기주도 학습'}</span></div>`;
+      right.innerHTML = renderCloudIcon(S.getSyncStatus(pref.lockedHomeId || ''), false);
+      return;
+    }
+
+    if (isKidScreen) {
+      const kid = S.getKid(activeKidId);
+      if (!kid) return;
+      const cards = S.ensureTodayCards(kid.id);
+      const remainMins = cards
+        .filter((c) => c.status !== 'done' && c.status !== 'skipped')
+        .reduce((sum, c) => sum + (Number(c.minutes) || 0), 0);
+      left.innerHTML = `
+        <button type="button" class="avatar-pill" id="btn-switch-profile" aria-label="처음 화면으로">
+          <span class="avatar-emoji">${esc(kid.avatar)}</span>
+          <span>${esc(kid.name)}</span>
+        </button>
+        <div class="topbar-meta">
+          <span class="topbar-sub tabular">${S.isSunday(new Date()) ? '일요일 · 쉬는 날' : `오늘 ${cards.length}장 · 남은 ${remainMins}분`}</span>
+        </div>
+      `;
+      right.innerHTML = renderCloudIcon(S.getSyncStatus(kid.home_id), true);
+      document.getElementById('btn-switch-profile').addEventListener('click', () => navigate('k0'));
+      return;
+    }
+
+    if (isParentScreen) {
+      const home = S.getHome(activeParentHomeId);
+      left.innerHTML = `
+        <button type="button" class="avatar-pill" id="btn-parent-home">
+          <span class="avatar-emoji" style="background:#E2E8F0">🔒</span>
+          <span>${home ? `${esc(home.name)} 부모` : '부모 화면'}</span>
+        </button>
+      `;
+      right.innerHTML = renderCloudIcon(S.getSyncStatus(activeParentHomeId), false);
+      document.getElementById('btn-parent-home').addEventListener('click', () => {
+        activeParentHomeId = null;
+        navigate('k0');
+      });
+    }
+  }
+
+  // ---- K0: 첫 방문 온보딩 / 가정 & 자녀 선택 ----
+  function renderK0() {
+    applyKidTheme(null);
+    const st = S.getState();
+    const pref = S.getLocalPref();
+    const lockedId = pref.lockedHomeId;
+    const el = document.getElementById('screen-k0');
+
+    // 1) 첫 방문자 (등록된 가정이 아직 없을 때)
+    if (st.home.length === 0) {
+      el.innerHTML = `
+        <div class="panel" style="max-width:520px;margin:28px auto 0;text-align:center;padding:34px 24px;">
+          <div style="font-size:3.2rem;margin-bottom:10px;">🏠</div>
+          <h1 style="margin:0 0 8px;font-size:1.6rem;font-weight:900;">오늘의 미션 시작하기</h1>
+          <p class="muted" style="margin:0 0 24px;">아이가 아바타를 한 번 누르면 오늘의 카드와 타이머가 열려요.<br/>부모 설정과 기록은 우리 집 전용으로 안전하게 분리돼요.</p>
+          <button type="button" class="btn btn-primary btn-full" id="btn-welcome-create">+ 우리 집 만들기 (10초)</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-outline btn-full" id="btn-welcome-pair">🔗 다른 기기 연결 코드 붙여넣기</button>
+          <div class="divider"></div>
+          <button type="button" class="btn btn-soft btn-sm" id="btn-welcome-demo">체험용 예시(현소채 3가정) 둘러보기</button>
+        </div>
+      `;
+      document.getElementById('btn-welcome-create').addEventListener('click', openCreateHomeModal);
+      document.getElementById('btn-welcome-pair').addEventListener('click', openPairImportModal);
+      document.getElementById('btn-welcome-demo').addEventListener('click', () => {
+        S.loadDemoHomes();
+        showToast('체험용 예시 가정을 불러왔어요');
+        renderK0();
+      });
+      return;
+    }
+
+    // 2) 기기가 특정 가정으로 고정된 경우
+    if (lockedId && S.getHome(lockedId)) {
+      const home = S.getHome(lockedId);
+      const kids = S.getHomeKids(lockedId);
+      const kidCards = kids.map((kid) => {
+        const isLast = pref.lastKidId === kid.id;
+        return `
+          <button type="button" class="profile-card" data-kid-id="${esc(kid.id)}" style="border-color:${isLast ? esc(kid.color) : 'var(--line)'}">
+            <div class="p-avatar" style="background:${esc(kid.color_soft)}">${esc(kid.avatar)}</div>
+            <div class="p-info">
+              <div class="p-name">${esc(kid.name)}</div>
+              <div class="p-sub">${esc(kid.grade)} · 하루 ${kid.blocks_per_day}블록</div>
+            </div>
+            <span class="p-badge">${isLast ? '최근 사용' : esc(kid.grade)}</span>
+          </button>
+        `;
+      }).join('');
+
+      el.innerHTML = `
+        <div class="k0-hero">
+          <h1>${esc(home.name)} 오늘의 미션</h1>
+          <p>자기 아바타를 한 번 누르면 오늘의 카드가 열려</p>
+        </div>
+        <div class="profile-grid" style="${kids.length === 1 ? 'grid-template-columns:1fr;max-width:420px;' : ''}">${kidCards}</div>
+        <div class="parent-entry-wrap">
+          <button type="button" class="parent-lock-btn" data-parent-home="${esc(home.id)}">
+            <span>🔒</span><span>${esc(home.name)} 부모 화면</span>
+          </button>
+        </div>
+      `;
+    } else {
+      // 3) 오픈 모드 (가정 카드 + 우리 집 만들기 + 연결 코드)
+      const homeCards = st.home.map((home) => {
+        const kids = S.getHomeKids(home.id);
+        const kidButtons = kids.map((kid) => `
+          <button type="button" class="profile-card" style="min-height:76px;padding:12px 14px;flex-direction:row;text-align:left;border-color:${pref.lastKidId === kid.id ? esc(kid.color) : 'var(--line)'}" data-kid-id="${esc(kid.id)}">
+            <div class="p-avatar" style="width:46px;height:46px;font-size:24px;border-radius:14px;background:${esc(kid.color_soft)}">${esc(kid.avatar)}</div>
+            <div class="p-info">
+              <div class="p-name" style="font-size:1.05rem;">${esc(kid.name)}</div>
+              <div class="p-sub">${esc(kid.grade)} · 하루 ${kid.blocks_per_day}블록</div>
+            </div>
+          </button>
+        `).join('');
+
+        return `
+          <div class="panel" style="display:flex;flex-direction:column;gap:10px;padding:16px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:1.05rem;">🏠 ${esc(home.name)}</strong>
+              <span class="badge">자녀 ${kids.length}명</span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">${kidButtons}</div>
+            <button type="button" class="parent-lock-btn" style="width:100%;justify-content:center;margin-top:auto;" data-parent-home="${esc(home.id)}">
+              <span>🔒</span><span>${esc(home.name)} 부모 화면</span>
+            </button>
+          </div>
+        `;
+      }).join('');
+
+      el.innerHTML = `
+        <div class="k0-hero">
+          <h1>오늘은 누가 할까?</h1>
+          <p>각 가정의 부모 설정·미션·마켓·친구는 해당 가정에서만 볼 수 있어요</p>
+        </div>
+        <div class="profile-grid" style="max-width:980px;">${homeCards}</div>
+        <div class="parent-entry-wrap" style="gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="btn-create-home" style="padding:12px 24px;border-radius:999px;">+ 우리 집 만들기</button>
+          <button type="button" class="btn btn-outline" id="btn-k0-pair" style="padding:12px 20px;border-radius:999px;">🔗 연결 코드 불러오기</button>
+        </div>
+      `;
+
+      document.getElementById('btn-create-home').addEventListener('click', openCreateHomeModal);
+      document.getElementById('btn-k0-pair').addEventListener('click', openPairImportModal);
+    }
+
+    el.querySelectorAll('[data-kid-id]').forEach((btn) => {
+      btn.addEventListener('click', () => handleSelectKid(btn.dataset.kidId));
+    });
+    el.querySelectorAll('[data-parent-home]').forEach((btn) => {
+      btn.addEventListener('click', () => openParentPinGate(btn.dataset.parentHome));
+    });
+  }
+
+  // ---- 새 기기 연결 코드 불러오기 모달 ----
+  function openPairImportModal() {
+    openModal(`
+      <div style="text-align:left;">
+        <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 기기 연결 코드 불러오기</h2>
+        <p class="muted" style="margin:0 0 12px;">다른 기기의 <strong>S1 우리 집 설정</strong>에서 복사한 연결 코드(<code>TM2-...</code>)를 붙여넣으면 3초 만에 우리 집 설정이 옮겨져요.</p>
+        <div class="field"><label>연결 코드</label><textarea class="textarea" id="pair-code-input" placeholder="TM2-... 코드를 여기에 붙여넣으세요"></textarea></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="pair-cancel">취소</button>
+          <button type="button" class="btn btn-primary" id="pair-apply">불러오기</button>
+        </div>
+      </div>
+    `);
+    document.getElementById('pair-cancel').addEventListener('click', closeModal);
+    document.getElementById('pair-apply').addEventListener('click', async () => {
+      const code = document.getElementById('pair-code-input').value.trim();
+      try {
+        const home = S.applyPairCode(code);
+        closeModal();
+        showToast(`${home.name} 설정을 불러왔어요!`);
+        if (S.canSync(home.id)) {
+          await S.sync(home.id);
+        }
+        renderK0();
+      } catch (err) {
+        showToast(err && err.message ? err.message : '연결 코드를 읽지 못했어요');
+      }
+    });
+  }
+
+  // ---- 새 가정 만들기 모달 ----
+  function openCreateHomeModal() {
+    const stageOptions = Object.keys(S.STAGE_PRESETS).map((k) =>
+      `<option value="${k}">${esc(S.STAGE_PRESETS[k].label)}</option>`
+    ).join('');
+    const colorOptions = S.THEME_PRESETS.map((c, idx) =>
+      `<option value="${c.color}" ${idx === 2 ? 'selected' : ''}>${esc(c.name)}</option>`
+    ).join('');
+
+    openModal(`
+      <div style="text-align:left;">
+        <h2 style="margin:0 0 6px;font-size:1.3rem;">🏠 우리 집 만들기</h2>
+        <p class="muted" style="margin:0 0 14px;">첫 번째 자녀를 등록하면 바로 시작할 수 있어요. 둘째·셋째는 부모 화면에서 언제든 추가할 수 있어요.</p>
+        <div class="field"><label>우리 집 이름</label><input class="input" id="ch-home-name" placeholder="예: 민수네 / 지유·준서네" /></div>
+        <div class="row-inline">
+          <div class="field"><label>자녀 이름</label><input class="input" id="ch-kid-name" placeholder="예: 민수" /></div>
+          <div class="field"><label>학년/단계</label><select class="select" id="ch-stage">${stageOptions}</select></div>
+        </div>
+        <div class="row-inline">
+          <div class="field">
+            <label>아바타</label>
+            <select class="select" id="ch-avatar">
+              <option value="🦁">🦁 사자</option><option value="🦊">🦊 여우</option><option value="🦉">🦉 부엉이</option>
+              <option value="🐰">🐰 토끼</option><option value="🐻">🐻 곰</option><option value="🐧">🐧 펭귄</option>
+              <option value="🐶">🐶 강아지</option><option value="🐱">🐱 고양이</option><option value="🐼">🐼 판다</option><option value="🚀">🚀 로켓</option>
+            </select>
+          </div>
+          <div class="field"><label>테마 색</label><select class="select" id="ch-color">${colorOptions}</select></div>
+        </div>
+        <div class="field"><label>우리 집 부모 PIN (4자리 숫자)</label><input class="input" id="ch-pin" maxlength="4" inputmode="numeric" placeholder="예: 1234 (비우면 첫 진입 시 설정)" /></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px;">
+          <button type="button" class="btn btn-outline" id="ch-cancel">취소</button>
+          <button type="button" class="btn btn-primary" id="ch-submit">만들기</button>
+        </div>
+      </div>
+    `);
+
+    document.getElementById('ch-cancel').addEventListener('click', closeModal);
+    document.getElementById('ch-submit').addEventListener('click', () => {
+      const childName = document.getElementById('ch-kid-name').value.trim();
+      const homeName = document.getElementById('ch-home-name').value.trim() || `${childName}네`;
+      const stage = document.getElementById('ch-stage').value;
+      const avatar = document.getElementById('ch-avatar').value;
+      const color = document.getElementById('ch-color').value;
+      const pin = document.getElementById('ch-pin').value.trim();
+
+      if (!childName) return showToast('자녀 이름을 입력해 주세요');
+      if (pin && !/^\d{4}$/.test(pin)) return showToast('부모 PIN은 숫자 4자리여야 해요');
+
+      const created = S.createHome({ homeName, childName, stage, avatar, color, parentPin: pin });
+      closeModal();
+      showToast(`${created.home.name}가 만들어졌어요!`);
+      renderK0();
+    });
+  }
+
+  function handleSelectKid(kidId) {
+    const kid = S.getKid(kidId);
+    if (!kid) return;
+    const pref = S.getLocalPref();
+    if (pref.lastKidId && pref.lastKidId !== kidId) {
+      openModal(`
+        <div class="modal-emoji">${esc(kid.avatar)}</div>
+        <h2 style="margin:0 0 8px;font-size:1.4rem;">${esc(kid.name)}이 맞아?</h2>
+        <p class="muted" style="margin:0 0 20px;">다른 사람 기록과 섞이지 않게 한 번만 확인할게</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="modal-cancel">아니</button>
+          <button type="button" class="btn btn-primary" style="background:${esc(kid.color)}" id="modal-confirm">응, 맞아</button>
+        </div>
+      `);
+      document.getElementById('modal-cancel').addEventListener('click', closeModal);
+      document.getElementById('modal-confirm').addEventListener('click', () => { closeModal(); enterKidHome(kidId); });
+      return;
+    }
+    enterKidHome(kidId);
+  }
+
+  function enterKidHome(kidId) {
+    activeKidId = kidId;
+    S.updateLocalPref({ lastKidId: kidId });
+    applyKidTheme(S.getKid(kidId));
+    navigate('k1');
+  }
+
+  // ---- K1: 오늘 ----
+  function renderK1() {
+    const kid = S.getKid(activeKidId);
+    if (!kid) return navigate('k0');
+    const home = S.getHome(kid.home_id);
+    if (!home) return navigate('k0');
+    applyKidTheme(kid);
+
+    const el = document.getElementById('screen-k1');
+    const wk = S.ensureCurrentWeek(home.id);
+    const homePref = S.getHomePref(home.id);
+    const homeKids = S.getHomeKids(home.id);
+    const weekTotal = S.getHomeWeekTotal(home.id, wk.week_id);
+    const weekGoal = Math.max(1, Number(wk.goal) || 15);
+    const weekPct = Math.min(100, Math.round((weekTotal / weekGoal) * 100));
+    const gaugeTitle = homeKids.length > 1 ? `${home.name} 가족 합산` : `${home.name} 이번 주 목표`;
+
+    if (S.isSunday(new Date())) {
+      el.innerHTML = `
+        <div class="panel sunday-card">
+          <div style="font-size:3rem;margin-bottom:10px;">🌿</div>
+          <h2 style="margin:0 0 8px;">일요일은 쉬는 날이야</h2>
+          <p class="muted" style="margin:0;">내일 월요일에 새 카드가 다시 깔려</p>
+        </div>
+        <div class="spacer"></div>
+        ${renderHomeGoalGaugeHtml(gaugeTitle, weekTotal, weekGoal, weekPct, wk.reward_text)}
+      `;
+      return;
+    }
+
+    const cards = S.ensureTodayCards(kid.id);
+    const nextPlanned = cards.find((c) => c.status === 'planned' || c.status === 'running');
+    const minDone = S.getTodayMinimumDone(kid.id);
+    const myTodayCoins = S.getTodayCoins(kid.id);
+
+    const cardsHtml = cards.map((card) => {
+      const flipped = card.flipped || card.status !== 'planned';
+      const statusText =
+        card.status === 'done' ? '끝남' :
+        card.status === 'running' ? '진행 중' :
+        card.status === 'skipped' ? '오늘은 여기까지' :
+        `${card.minutes}분 · 코인 ${card.coin_value}`;
+
+      return `
+        <div class="flip-card ${flipped ? 'flipped' : ''} ${esc(card.status)}" data-card-id="${esc(card.id)}">
+          <div class="flip-card-inner">
+            <div class="flip-face flip-back" data-action="flip" data-card-id="${esc(card.id)}">
+              <div class="q-mark">?</div>
+              <div class="q-hint">눌러서 뒤집기</div>
+            </div>
+            <div class="flip-face flip-front">
+              <div class="card-info">
+                <div class="card-title">${esc(card.title)}</div>
+                <div class="card-detail">${esc(card.detail || `${card.minutes}분 블록`)}</div>
+                <span class="card-status-chip ${esc(card.status)}">${esc(statusText)}</span>
+              </div>
+              <div>
+                ${card.status === 'done'
+                  ? `<span style="font-size:1.6rem;">✅</span>`
+                  : card.status === 'skipped'
+                    ? `<span class="muted">다음에</span>`
+                    : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속' : '카드 뽑기'}</button>`
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    el.innerHTML = `
+      <div class="kid-layout">
+        <div>
+          <div class="section-label">
+            <span>오늘의 카드</span>
+            <span class="tabular">오늘 내 코인 ${myTodayCoins}</span>
+          </div>
+          <div class="cards-stack">${cardsHtml || `<div class="panel"><p class="muted" style="margin:0;">오늘 잡힌 카드가 아직 없어. ${esc(home.name)} 부모 화면에서 미션을 추가할 수 있어.</p></div>`}</div>
+
+          <div class="min-banner">
+            <div class="min-banner-text">${kid.min_minutes}분만 해도 오늘은 살아 있는 날이야</div>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-min-done" ${minDone ? 'disabled style="opacity:0.55"' : ''}>
+              ${minDone ? '오늘 출석 완료' : '최소선 · +1'}
+            </button>
+          </div>
+
+          ${nextPlanned ? `
+            <div class="spacer"></div>
+            <button type="button" class="btn btn-primary btn-full" id="btn-quick-draw">카드 뽑기</button>
+          ` : `
+            <div class="spacer"></div>
+            <button type="button" class="btn btn-soft btn-full" id="btn-go-board">내 보드 보러 가기</button>
+          `}
+        </div>
+
+        <div>
+          <div class="section-label"><span>${esc(home.name)} 이번 주</span><span class="tabular">${esc(S.getWeekRangeLabel(wk.week_id))}</span></div>
+          ${renderHomeGoalGaugeHtml(gaugeTitle, weekTotal, weekGoal, weekPct, wk.reward_text)}
+          ${homePref.showCampfire !== false ? renderCampfireHtml(home, kid, cards) : ''}
+          <div class="spacer"></div>
+          <div class="panel">
+            <div style="font-weight:800;margin-bottom:6px;">힘든 날 최소선</div>
+            <div class="muted">${esc(kid.min_label || `${kid.min_minutes}분`)}</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    el.querySelectorAll('[data-action="flip"]').forEach((face) => {
+      face.addEventListener('click', () => { S.updateCard(face.dataset.cardId, { flipped: true }); renderK1(); });
+    });
+    el.querySelectorAll('[data-action="start"]').forEach((btn) => {
+      btn.addEventListener('click', () => startCardTimer(btn.dataset.cardId));
+    });
+    const quickDraw = document.getElementById('btn-quick-draw');
+    if (quickDraw && nextPlanned) {
+      quickDraw.addEventListener('click', () => { S.updateCard(nextPlanned.id, { flipped: true }); startCardTimer(nextPlanned.id); });
+    }
+    const goBoard = document.getElementById('btn-go-board');
+    if (goBoard) goBoard.addEventListener('click', () => navigate('k4'));
+    const minBtn = document.getElementById('btn-min-done');
+    if (minBtn && !minDone) {
+      minBtn.addEventListener('click', () => {
+        const res = S.completeMinimum(kid.id);
+        if (res && !res.already) openK3CompletionModal(kid, '최소선 출석', 1, '오늘도 살아 있는 날이야');
+      });
+    }
+  }
+
+  function renderCampfireHtml(home, kid, cards) {
+    const hour = new Date().getHours();
+    const daySeed = new Date().getDate();
+    const slot = (hour + daySeed) % 4;
+    const activeLines = ['오늘 벌써 2장 끝냈어', '방금 15분 집중 완료', '오늘 할 일 거의 다 했어', '지금 다음 카드 진행 중'];
+
+    const doneToday = cards.filter((c) => c.status === 'done').length;
+    const runningToday = cards.some((c) => c.status === 'running');
+    const minDone = S.getTodayMinimumDone(kid.id);
+    const meLit = doneToday > 0 || minDone || runningToday;
+    const meStatus = doneToday > 0 ? `오늘 ${doneToday}장 끝냄` : runningToday ? '지금 집중 중' : minDone ? '오늘 출석 완료' : '곧 시작할 예정';
+
+    const st = S.getState();
+    const seats = [{ emoji: kid.avatar, name: kid.name, badge: '나', isMe: true, lit: meLit, status: meStatus }];
+
+    S.getHomeKids(home.id).filter((k) => k.id !== kid.id).forEach((sib, idx) => {
+      seats.push({ emoji: sib.avatar, name: sib.name, badge: sib.grade, isMe: false, lit: true, status: activeLines[(slot + idx) % activeLines.length] });
+    });
+
+    const myHomeBuddies = (st.buddy || []).filter((b) => b.active && b.home_id === home.id && (b.kid_id === 'all' || b.kid_id === kid.id));
+    myHomeBuddies.forEach((b, idx) => {
+      seats.push({ emoji: b.avatar || '🌟', name: b.name, badge: b.role || '친구', isMe: false, lit: true, status: activeLines[(slot + idx + 1) % activeLines.length] });
+    });
+
+    if (home.peer_group === 'hyunsoche') {
+      const groupHomes = st.home.filter((h) => h.peer_group === 'hyunsoche' && h.id !== home.id).map((h) => h.id);
+      st.kid.filter((k) => groupHomes.includes(k.home_id)).forEach((p, idx) => {
+        seats.push({ emoji: p.avatar, name: p.name, badge: p.grade, isMe: false, lit: true, status: activeLines[(slot + idx + 2) % activeLines.length] });
+      });
+    } else if (seats.length < 3) {
+      [{ emoji: '🐰', name: '도윤', badge: '또래' }, { emoji: '🐻', name: '서연', badge: '또래' }]
+        .slice(0, 3 - seats.length)
+        .forEach((p, idx) => {
+          seats.push({ emoji: p.emoji, name: p.name, badge: p.badge, isMe: false, lit: true, status: activeLines[(slot + idx) % activeLines.length] });
+        });
+    }
+
+    const litCount = seats.filter((s) => s.lit).length;
+    const flameScale = (0.85 + Math.min(4, litCount) * 0.08).toFixed(2);
+    const firstBuddy = myHomeBuddies[0];
+    const cheerText = meLit
+      ? `${callKidName(kid.name)}, 오늘 자리에도 불이 켜졌어`
+      : firstBuddy
+        ? `${callKidName(kid.name)}, ${firstBuddy.role || '친구'} ${firstBuddy.name}도 이만큼 했네 · 오늘 할 일 해볼까?`
+        : `${callKidName(kid.name)}, 친구들도 지금 열심히 하고 있어`;
+
+    return `
+      <div class="spacer"></div>
+      <div class="campfire-box">
+        <div class="campfire-stars"></div>
+        <div class="campfire-head">
+          <span class="campfire-title">함께하는 캠프파이어</span>
+          <span class="campfire-pill tabular">불 켜진 자리 ${litCount} / ${seats.length}</span>
+        </div>
+        <div class="campfire-center">
+          <div class="campfire-flame-wrap">
+            <div class="campfire-glow"></div>
+            <div class="campfire-flame" style="transform:scale(${flameScale})">🔥</div>
+          </div>
+          <div class="campfire-cheer">${esc(cheerText)}</div>
+        </div>
+        <div class="campfire-seats">
+          ${seats.map((s) => `
+            <div class="cf-seat ${s.isMe ? 'me' : ''} ${s.lit ? 'lit' : ''}">
+              <span class="cf-emoji">${esc(s.emoji)}</span>
+              <div class="cf-meta">
+                <div class="cf-name">${esc(s.name)}<span class="cf-chip ${s.isMe ? 'me' : ''}">${esc(s.badge)}</span></div>
+                <div class="cf-status">${esc(s.status)}</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderHomeGoalGaugeHtml(title, total, goal, pct, rewardText) {
+    return `
+      <div class="family-gauge-box">
+        <div class="gauge-head">
+          <span class="gauge-title">${esc(title)}</span>
+          <span class="gauge-num tabular">${total} / ${goal}</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        <div class="gauge-sub">${esc(rewardText || '이번 주 우리 집 보상')} · ${pct}%</div>
+      </div>
+    `;
+  }
+
+  // ---- K2: 타이머 (+ 종료음 & 음소거 토글) ----
+  function startCardTimer(cardId) {
+    const card = S.getState().day_card.find((c) => c.id === cardId);
+    if (!card) return;
+    if (!card.started_at || card.status === 'planned') {
+      S.updateCard(cardId, { flipped: true, status: 'running', started_at: new Date().toISOString(), paused_ms: 0, paused_at: '' });
+    }
+    activeCardId = cardId;
+    timerChimedForCard = null;
+    navigate('k2');
+  }
+
+  function getCardRemainingMs(card) {
+    const durationMs = (Number(card.minutes) || 15) * 60 * 1000;
+    if (!card.started_at) return durationMs;
+    const startMs = new Date(card.started_at).getTime();
+    const pausedMs = Number(card.paused_ms) || 0;
+    const refNow = card.paused_at ? new Date(card.paused_at).getTime() : Date.now();
+    return Math.max(0, durationMs - Math.max(0, refNow - startMs - pausedMs));
+  }
+
+  function formatMmSs(ms) {
+    const totalSec = Math.ceil(ms / 1000);
+    return `${String(Math.floor(totalSec / 60)).padStart(2, '0')}:${String(totalSec % 60).padStart(2, '0')}`;
+  }
+
+  function renderK2() {
+    const kid = S.getKid(activeKidId);
+    const card = S.getState().day_card.find((c) => c.id === activeCardId);
+    if (!kid || !card) return navigate('k1');
+    applyKidTheme(kid);
+
+    const hp = S.getHomePref(kid.home_id);
+    const soundOn = hp.soundEnabled !== false;
+    const el = document.getElementById('screen-k2');
+    const isPaused = Boolean(card.paused_at);
+
+    el.innerHTML = `
+      <div class="timer-wrap">
+        <div style="display:flex;justify-content:flex-end;margin-bottom:6px;">
+          <button type="button" class="btn btn-outline btn-sm" id="btn-sound-toggle">${soundOn ? '🔔 종료음 켜짐' : '🔇 음소거'}</button>
+        </div>
+        <h1 class="timer-mission-title">${esc(card.title)}</h1>
+        <p class="timer-mission-detail">${esc(card.detail || `${card.minutes}분 집중`)}</p>
+
+        <div class="timer-ring-box">
+          <svg class="timer-ring-svg" viewBox="0 0 260 260" aria-hidden="true">
+            <circle class="timer-ring-bg" cx="130" cy="130" r="112"></circle>
+            <circle class="timer-ring-fg" id="timer-ring-fg" cx="130" cy="130" r="112"
+              stroke-dasharray="${RING_CIRCUMFERENCE.toFixed(2)}" stroke-dashoffset="0"></circle>
+          </svg>
+          <div class="timer-center">
+            <div class="timer-digits tabular" id="timer-digits">00:00</div>
+            <div class="timer-state-text" id="timer-state-text">${isPaused ? '잠깐 멈춤' : '진행 중'}</div>
+          </div>
+        </div>
+
+        <p class="timer-note">앱을 닫아도 계속 세요</p>
+        <button type="button" class="btn btn-primary btn-full" id="btn-timer-done">다 했어 · +${card.coin_value || 1}</button>
+        <div class="timer-actions-sub">
+          <button type="button" class="btn btn-outline" id="btn-timer-pause">${isPaused ? '다시 시작' : '잠깐 멈춤'}</button>
+          <button type="button" class="btn btn-outline" id="btn-timer-stop">그만</button>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('btn-sound-toggle').addEventListener('click', () => {
+      const next = !soundOn;
+      S.updateHomePref(kid.home_id, { soundEnabled: next });
+      if (next) playTimerDoneChime();
+      renderK2();
+    });
+
+    function tick() {
+      const latest = S.getState().day_card.find((c) => c.id === activeCardId);
+      if (!latest) return;
+      const durationMs = (Number(latest.minutes) || 15) * 60 * 1000;
+      const rem = getCardRemainingMs(latest);
+      const digits = document.getElementById('timer-digits');
+      const fg = document.getElementById('timer-ring-fg');
+      const stText = document.getElementById('timer-state-text');
+      if (digits) digits.textContent = formatMmSs(rem);
+      if (fg) fg.style.strokeDashoffset = (Math.min(1, Math.max(0, 1 - rem / durationMs)) * RING_CIRCUMFERENCE).toFixed(2);
+      if (stText) stText.textContent = rem <= 0 ? '시간이 다 됐어' : (latest.paused_at ? '잠깐 멈춤' : '진행 중');
+
+      if (rem <= 0 && !latest.paused_at && timerChimedForCard !== latest.id) {
+        timerChimedForCard = latest.id;
+        if (S.getHomePref(kid.home_id).soundEnabled !== false) playTimerDoneChime();
+      }
+    }
+
+    tick();
+    clearTimerLoop();
+    timerInterval = setInterval(tick, 500);
+
+    document.getElementById('btn-timer-done').addEventListener('click', () => {
+      clearTimerLoop();
+      const res = S.completeCard(card.id);
+      if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '다 했어');
+      else navigate('k1');
+    });
+
+    document.getElementById('btn-timer-pause').addEventListener('click', () => {
+      const latest = S.getState().day_card.find((c) => c.id === card.id);
+      if (!latest) return;
+      if (latest.paused_at) {
+        const extra = Date.now() - new Date(latest.paused_at).getTime();
+        S.updateCard(card.id, { paused_ms: (Number(latest.paused_ms) || 0) + extra, paused_at: '' });
+      } else {
+        S.updateCard(card.id, { paused_at: new Date().toISOString() });
+      }
+      renderK2();
+    });
+
+    document.getElementById('btn-timer-stop').addEventListener('click', () => {
+      clearTimerLoop();
+      openModal(`
+        <div class="modal-emoji">🌙</div>
+        <h2 style="margin:0 0 8px;">오늘은 여기까지 할까?</h2>
+        <p class="muted" style="margin:0 0 20px;">나중에 다시 꺼내도 괜찮아</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="stop-back">계속하기</button>
+          <button type="button" class="btn btn-dark" id="stop-yes">응, 여기까지</button>
+        </div>
+      `);
+      document.getElementById('stop-back').addEventListener('click', () => { closeModal(); renderK2(); });
+      document.getElementById('stop-yes').addEventListener('click', () => {
+        S.updateCard(card.id, { status: 'skipped', paused_at: '', ended_at: new Date().toISOString() });
+        closeModal();
+        navigate('k1');
+      });
+    });
+  }
+
+  // ---- K3: 슈퍼 축하 모달 (폭죽 + 팡파레 + 응원 친구 단체 환호) ----
+  function getCelebrationPeers(kid) {
+    const home = S.getHome(kid.home_id);
+    const st = S.getState();
+    const peers = [];
+
+    // 1) 부모가 등록한 동기부여 친구(해당 가정 전용) 최우선 등장
+    const myHomeBuddies = (st.buddy || []).filter((b) => b.active && b.home_id === kid.home_id && (b.kid_id === 'all' || b.kid_id === kid.id));
+    myHomeBuddies.forEach((b) => {
+      peers.push({ emoji: b.avatar || '🌟', name: b.name, role: b.role || '친구', isBuddy: true });
+    });
+
+    // 2) 같은 집 형제·자매
+    S.getHomeKids(kid.home_id).filter((k) => k.id !== kid.id).forEach((sib) => {
+      peers.push({ emoji: sib.avatar, name: sib.name, role: sib.grade || '가족', isBuddy: false });
+    });
+
+    // 3) 현소채 체험 그룹 또래 또는 기본 또래 친구
+    if (home && home.peer_group === 'hyunsoche') {
+      const groupHomes = st.home.filter((h) => h.peer_group === 'hyunsoche' && h.id !== home.id).map((h) => h.id);
+      st.kid.filter((k) => groupHomes.includes(k.home_id)).forEach((p) => {
+        peers.push({ emoji: p.avatar, name: p.name, role: p.grade || '친구', isBuddy: false });
+      });
+    }
+    if (peers.length < 3) {
+      [{ emoji: '🐰', name: '도윤', role: '또래' }, { emoji: '🐻', name: '서연', role: '또래' }, { emoji: '🦊', name: '하준', role: '또래' }]
+        .slice(0, 3 - peers.length)
+        .forEach((p) => peers.push({ emoji: p.emoji, name: p.name, role: p.role, isBuddy: false }));
+    }
+    return peers.slice(0, 4);
+  }
+
+  function openK3CompletionModal(kid, title, coinGain, subtitle) {
+    const myWeekCoins = S.getWeekCoins(kid.id);
+    const todayCards = S.ensureTodayCards(kid.id);
+    const doneToday = todayCards.filter((c) => c.status === 'done').length;
+    const totalToday = todayCards.length;
+    const isAllClear = totalToday > 0 && doneToday >= totalToday;
+
+    const headlines = isAllClear
+      ? ['오늘 미션 완전 정복!! 👑', '우와아아!! 오늘 올클리어!! 🏆', '전설 탄생!! 전부 다 해냈어!! 🚀']
+      : ['우와아아!! 진짜 멋져!! 🎉', '해냈다!! 최고야 최고!! 🏆', '대박!! 박수 짝짝짝!! 👏', '미션 클리어!! 불꽃 활약!! 🔥'];
+    const headline = headlines[Math.floor(Math.random() * headlines.length)];
+
+    const comboLabel = isAllClear
+      ? `👑 오늘 ${doneToday}/${totalToday} 올클리어 달성!`
+      : doneToday >= 2
+        ? `⚡ 오늘 ${doneToday}연속 미션 성공!`
+        : '🔥 오늘의 첫 불꽃 점화!';
+
+    const buddyLinesPool = [
+      '우와아!! 진짜 멋져!! 🙌',
+      '짝짝짝!! 완전 최고야!! 👏',
+      '대박!! 나도 박수쳐!! 🎉',
+      '오늘의 주인공이야!! 🏆',
+      '와!! 불꽃이 활활!! 🔥',
+      '하이파이브 하자!! ✋',
+      '진짜 대단해!! 엄지척!! 👍',
+      '나도 힘 받아서 더 할래!! ⚡'
+    ];
+
+    const peers = getCelebrationPeers(kid);
+    const firstBuddy = peers.find((p) => p.isBuddy) || peers[0];
+    const friendsBanner = firstBuddy
+      ? `🎊 ${callKidName(kid.name)}, ${firstBuddy.role} ${firstBuddy.name}도 두 팔 번쩍 들고 환호 중!!`
+      : `🎊 ${callKidName(kid.name)}, 캠프파이어 친구들이 다 같이 환호하고 있어!!`;
+
+    function buildFriendsHtml(offsetSeed) {
+      return peers.map((p, idx) => {
+        const line = buddyLinesPool[(offsetSeed + idx * 2) % buddyLinesPool.length];
+        const delay = (idx * 0.14).toFixed(2);
+        return `
+          <div class="celeb-friend-card" style="animation-delay:${delay}s;">
+            <div class="celeb-friend-bubble">${esc(line)}</div>
+            <span class="celeb-friend-emoji">${esc(p.emoji)}</span>
+            <div class="celeb-friend-name">${esc(p.name)}<span class="celeb-friend-role">${esc(p.role)}</span></div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    let cheerSeed = Math.floor(Math.random() * buddyLinesPool.length);
+    const stickerNote = kid.board_mode === 'sticker20'
+      ? '<p style="margin:10px 0 0;font-size:0.84rem;font-weight:700;color:#B45309;">⭐ 벽의 20칸 판에도 반짝 스티커 하나 크게 붙여보자!</p>'
+      : '';
+
+    openModal(`
+      <div class="celeb-sunburst" aria-hidden="true"></div>
+      <div class="celeb-inner">
+        <div class="celeb-combo-pill">${esc(comboLabel)}</div>
+        <div class="celeb-hero-stage" id="celeb-hero-tap" title="누르면 폭죽이 한 번 더 터져요!">
+          <span class="celeb-side-spark">🎉</span>
+          <div class="celeb-avatar-wrap">
+            <span class="celeb-crown">👑</span>
+            <span class="celeb-avatar-emoji">${esc(kid.avatar)}</span>
+          </div>
+          <span class="celeb-side-spark right">🏆</span>
+        </div>
+        <h2 class="celeb-headline">${esc(headline)}</h2>
+        <p class="celeb-mission-sub">${esc(title)} · ${esc(subtitle)}!</p>
+        <div class="celeb-coin-burst tabular">🪙 +${coinGain} 코인 획득!</div>
+        <p class="muted tabular" style="margin:8px 0 0;font-weight:700;">이번 주 내 코인 <strong>${myWeekCoins}개</strong></p>
+        ${stickerNote}
+
+        <div class="celeb-friends-stage">
+          <div class="celeb-friends-banner">${esc(friendsBanner)}</div>
+          <div class="celeb-friends-row" id="celeb-friends-row">
+            ${buildFriendsHtml(cheerSeed)}
+          </div>
+          <button type="button" class="celeb-more-burst" id="btn-more-fireworks">🎆 폭죽 & 친구 환호 한 번 더 터뜨리기!</button>
+        </div>
+
+        <div class="spacer"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="k3-done">오늘은 여기까지</button>
+          <button type="button" class="btn btn-primary" style="background:${esc(kid.color)}" id="k3-more">한 장 더 도전! 🚀</button>
+        </div>
+      </div>
+    `);
+
+    const backdrop = document.getElementById('modal-backdrop');
+    if (backdrop) backdrop.classList.add('celebration-mode');
+
+    startCelebrationFireworks();
+    if (S.getHomePref(kid.home_id).soundEnabled !== false) playVictoryFanfare();
+
+    function replayBurst() {
+      cheerSeed = (cheerSeed + 1) % buddyLinesPool.length;
+      const row = document.getElementById('celeb-friends-row');
+      if (row) row.innerHTML = buildFriendsHtml(cheerSeed);
+      triggerExtraCelebrationBurst();
+      if (S.getHomePref(kid.home_id).soundEnabled !== false) playVictoryFanfare();
+    }
+
+    const burstBtn = document.getElementById('btn-more-fireworks');
+    if (burstBtn) burstBtn.addEventListener('click', replayBurst);
+    const heroTap = document.getElementById('celeb-hero-tap');
+    if (heroTap) heroTap.addEventListener('click', replayBurst);
+
+    document.getElementById('k3-done').addEventListener('click', () => { closeModal(); navigate('k4'); });
+    document.getElementById('k3-more').addEventListener('click', () => { closeModal(); navigate('k1'); });
+  }
+
+  // ---- K4: 내 보드 ----
+  function renderK4() {
+    const kid = S.getKid(activeKidId);
+    if (!kid) return navigate('k0');
+    const home = S.getHome(kid.home_id);
+    applyKidTheme(kid);
+
+    const wk = S.ensureCurrentWeek(home.id);
+    const myBalance = S.getCoinBalance(kid.id);
+    const myWeekCoins = S.getWeekCoins(kid.id, wk.week_id);
+    const activeDays = S.getActiveDaysInWeek(kid.id, wk.week_id);
+    const lvl = S.getKidLevel(kid.id);
+    const homeTotal = S.getHomeWeekTotal(home.id, wk.week_id);
+    const homeGoal = Math.max(1, Number(wk.goal) || 15);
+    const homePct = Math.min(100, Math.round((homeTotal / homeGoal) * 100));
+    const gaugeTitle = S.getHomeKids(home.id).length > 1 ? `${home.name} 가족 합산` : `${home.name} 이번 주 목표`;
+
+    let boardInner = '';
+    if (kid.board_mode === 'sticker20') {
+      const filled = Math.min(20, myWeekCoins);
+      const cells = Array.from({ length: 20 }, (_, i) => `<div class="sticker-cell ${i < filled ? 'filled' : ''}">${i < filled ? '⭐' : i + 1}</div>`).join('');
+      boardInner = `
+        <div class="panel">
+          <div class="gauge-head">
+            <span class="gauge-title">내 20칸 스티커 보드</span>
+            <span class="gauge-num tabular">${filled} / 20</span>
+          </div>
+          <div class="sticker-grid">${cells}</div>
+        </div>
+      `;
+    } else {
+      boardInner = `
+        <div class="panel">
+          <div class="gauge-head">
+            <span class="gauge-title">이번 주 레벨 · ${esc(lvl.name)}</span>
+            <span class="gauge-num tabular">${lvl.pct}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${lvl.pct}%"></div></div>
+          <div class="level-steps">
+            <div class="level-step ${lvl.pct >= 40 ? 'reached' : ''}">Lv.1<br/>40%</div>
+            <div class="level-step ${lvl.pct >= 70 ? 'reached' : ''}">Lv.2<br/>70%</div>
+            <div class="level-step ${lvl.pct >= 100 ? 'reached' : ''}">Lv.3<br/>100%</div>
+          </div>
+          <p class="muted tabular" style="margin:12px 0 0;">이번 주 ${lvl.earned} / ${lvl.goal} 코인</p>
+        </div>
+      `;
+    }
+
+    document.getElementById('screen-k4').innerHTML = `
+      <div class="kpi-strip">
+        <div class="kpi-box"><div class="kpi-val tabular">${myBalance}</div><div class="kpi-lbl">내 코인</div></div>
+        <div class="kpi-box"><div class="kpi-val tabular">${myWeekCoins}</div><div class="kpi-lbl">이번 주</div></div>
+        <div class="kpi-box"><div class="kpi-val tabular">${activeDays}일</div><div class="kpi-lbl">0분 아닌 날</div></div>
+      </div>
+      <div class="kid-layout">
+        <div>${boardInner}</div>
+        <div>${renderHomeGoalGaugeHtml(gaugeTitle, homeTotal, homeGoal, homePct, wk.reward_text)}</div>
+      </div>
+    `;
+  }
+
+  // ---- K5: 마켓 ----
+  function renderK5() {
+    const kid = S.getKid(activeKidId);
+    if (!kid) return navigate('k0');
+    const home = S.getHome(kid.home_id);
+    applyKidTheme(kid);
+
+    const el = document.getElementById('screen-k5');
+    const hp = S.getHomePref(home.id);
+    const marketOpen = S.isSaturday(new Date()) || Boolean(hp.marketTestMode);
+    const myBalance = S.getCoinBalance(kid.id);
+    const wk = S.ensureCurrentWeek(home.id);
+    const usedCap = S.getWeeklyRewardRequestCount(kid.id);
+    const cap = Number(wk.weekly_reward_cap) || 2;
+
+    if (!marketOpen) {
+      el.innerHTML = `
+        <div class="panel market-lock-card">
+          <div class="market-lock-icon">🛍️</div>
+          <h2 style="margin:0 0 8px;">토요일에 열려</h2>
+          <p class="muted" style="margin:0 0 18px;">지금 모아둔 내 코인 <strong class="tabular">${myBalance}개</strong></p>
+          <button type="button" class="btn btn-soft" id="btn-back-today">오늘 카드로 가기</button>
+        </div>
+      `;
+      document.getElementById('btn-back-today').addEventListener('click', () => navigate('k1'));
+      return;
+    }
+
+    const items = S.getState().reward.filter((r) =>
+      r.home_id === home.id && (!r.target_kid_id || r.target_kid_id === 'all' || r.target_kid_id === kid.id)
+    );
+
+    const cardsHtml = items.map((r) => {
+      const canReq = r.status === 'open' && myBalance >= Number(r.price) && usedCap < cap;
+      let actionHtml = '';
+      if (r.status === 'requested' && r.requested_by === kid.id) actionHtml = `<span class="badge warn">승인 대기 중</span>`;
+      else if (r.status === 'approved' && r.requested_by === kid.id) actionHtml = `<span class="badge ok">승인됨</span>`;
+      else if (r.status !== 'open') actionHtml = `<span class="badge">진행 중</span>`;
+      else actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-req-id="${esc(r.id)}" ${canReq ? '' : 'disabled style="opacity:0.45"'}>신청</button>`;
+
+      return `
+        <div class="reward-card">
+          <div>
+            <div class="reward-name">${esc(r.name)}</div>
+            <div class="reward-price tabular">🪙 ${r.price}코인</div>
+          </div>
+          <div>${actionHtml}</div>
+        </div>
+      `;
+    }).join('');
+
+    el.innerHTML = `
+      <div class="panel" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+        <div>
+          <div style="font-weight:900;font-size:1.15rem;">${esc(home.name)} 토요일 마켓</div>
+          <div class="muted tabular">이번 주 신청 ${usedCap} / ${cap}건</div>
+        </div>
+        <div class="coin-pop" style="margin:0;">🪙 ${myBalance}</div>
+      </div>
+      <div class="reward-grid">${cardsHtml || '<div class="panel"><p class="muted" style="margin:0;">아직 등록된 마켓 물건이 없어요.</p></div>'}</div>
+    `;
+
+    el.querySelectorAll('[data-req-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const reward = S.getState().reward.find((r) => r.id === btn.dataset.reqId && r.home_id === home.id);
+        if (!reward) return;
+        openModal(`
+          <div class="modal-emoji">🎁</div>
+          <h2 style="margin:0 0 8px;">${esc(reward.name)}</h2>
+          <p class="muted" style="margin:0 0 20px;">${reward.price}코인으로 신청할까? 부모가 확인하면 확정돼</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <button type="button" class="btn btn-outline" id="req-cancel">취소</button>
+            <button type="button" class="btn btn-primary" id="req-confirm">신청하기</button>
+          </div>
+        `);
+        document.getElementById('req-cancel').addEventListener('click', closeModal);
+        document.getElementById('req-confirm').addEventListener('click', () => {
+          const res = S.requestReward(reward.id, kid.id);
+          closeModal();
+          if (res.ok) showToast('신청이 들어갔어');
+          else showToast(res.reason || '신청할 수 없어');
+          renderK5();
+        });
+      });
+    });
+  }
+
+  // ---- 가정별 독립 4자리 PIN 게이트 (+ 분실 재설정) ----
+  function openParentPinGate(homeId) {
+    const home = S.getHome(homeId);
+    if (!home) return;
+    const hp = S.getHomePref(homeId);
+    const isSetup = !hp.parentPin;
+    let entered = '';
+
+    function draw() {
+      const dots = [0, 1, 2, 3].map((i) => `<span class="pin-dot ${i < entered.length ? 'filled' : ''}"></span>`).join('');
+      const keys = ['1','2','3','4','5','6','7','8','9','취소','0','지움']
+        .map((k) => `<button type="button" class="pin-key" data-key="${k}">${k}</button>`).join('');
+
+      openModal(`
+        <div class="modal-emoji">🔒</div>
+        <h2 style="margin:0 0 6px;">${esc(home.name)} 부모 ${isSetup ? 'PIN 만들기' : 'PIN 입력'}</h2>
+        <p class="muted" style="margin:0;">${isSetup ? `${esc(home.name)} 전용 4자리 숫자를 정해주세요` : `${esc(home.name)} 부모 4자리 PIN을 눌러주세요`}</p>
+        <div class="pin-display">${dots}</div>
+        <div class="pin-pad">${keys}</div>
+        ${!isSetup ? `<div style="margin-top:14px;"><button type="button" class="muted" id="btn-forgot-pin" style="text-decoration:underline;font-size:0.82rem;">PIN을 잊었나요?</button></div>` : ''}
+      `);
+
+      const forgotBtn = document.getElementById('btn-forgot-pin');
+      if (forgotBtn) {
+        forgotBtn.addEventListener('click', () => openPinResetModal(home));
+      }
+
+      document.querySelectorAll('.pin-key').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const k = btn.dataset.key;
+          if (k === '취소') return closeModal();
+          if (k === '지움') { entered = entered.slice(0, -1); return draw(); }
+          if (entered.length < 4) { entered += k; draw(); }
+          if (entered.length === 4) {
+            setTimeout(() => {
+              if (isSetup) {
+                S.updateHomePref(homeId, { parentPin: entered });
+                activeParentHomeId = homeId;
+                p2KidId = (S.getHomeKids(homeId)[0] || {}).id || null;
+                closeModal();
+                showToast(`${home.name} 부모 PIN이 저장됐어요`);
+                navigate('p1');
+              } else if (entered === hp.parentPin) {
+                activeParentHomeId = homeId;
+                p2KidId = (S.getHomeKids(homeId)[0] || {}).id || null;
+                closeModal();
+                navigate('p1');
+              } else {
+                entered = '';
+                showToast('PIN이 맞지 않아요');
+                draw();
+              }
+            }, 120);
+          }
+        });
+      });
+    }
+
+    draw();
+  }
+
+  function openPinResetModal(home) {
+    const hp = S.getHomePref(home.id);
+    const hasCode = Boolean(hp.familyCode && hp.familyCode.trim());
+    openModal(`
+      <div style="text-align:left;">
+        <h2 style="margin:0 0 6px;font-size:1.25rem;">🔑 ${esc(home.name)} 부모 PIN 재설정</h2>
+        <p class="muted" style="margin:0 0 14px;">${hasCode ? '설정해 둔 가정 코드를 입력하면 새 PIN을 만들 수 있어요.' : '가정 코드가 아직 없으므로 아래에 <strong>초기화</strong>라고 입력해 주세요.'}</p>
+        <div class="field">
+          <label>${hasCode ? '우리 집 가정 코드' : '"초기화" 입력'}</label>
+          <input class="input" id="reset-verify" placeholder="${hasCode ? '가정 코드 입력' : '초기화'}" />
+        </div>
+        <div class="field">
+          <label>새 부모 PIN (4자리 숫자)</label>
+          <input class="input" id="reset-new-pin" maxlength="4" inputmode="numeric" placeholder="예: 1234" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="reset-cancel">취소</button>
+          <button type="button" class="btn btn-primary" id="reset-confirm">PIN 변경</button>
+        </div>
+      </div>
+    `);
+    document.getElementById('reset-cancel').addEventListener('click', closeModal);
+    document.getElementById('reset-confirm').addEventListener('click', () => {
+      const verify = document.getElementById('reset-verify').value.trim();
+      const newPin = document.getElementById('reset-new-pin').value.trim();
+      if (hasCode && verify !== hp.familyCode.trim()) return showToast('가정 코드가 맞지 않아요');
+      if (!hasCode && verify !== '초기화') return showToast('"초기화"를 정확히 입력해 주세요');
+      if (!/^\d{4}$/.test(newPin)) return showToast('새 PIN은 숫자 4자리여야 해요');
+      S.updateHomePref(home.id, { parentPin: newPin });
+      activeParentHomeId = home.id;
+      p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null;
+      closeModal();
+      showToast('새 부모 PIN으로 변경했어요');
+      navigate('p1');
+    });
+  }
+
+  function requireParentHome() {
+    if (!activeParentHomeId || !S.getHome(activeParentHomeId)) { navigate('k0'); return null; }
+    return S.getHome(activeParentHomeId);
+  }
+
+  function renderParentTabs(active) {
+    const tabs = [
+      { id: 'p1', label: 'P1 대시보드' },
+      { id: 'p2', label: 'P2 자녀·미션·친구' },
+      { id: 'p3', label: 'P3 마켓 승인' },
+      { id: 'p4', label: 'P4 주간 리뷰' },
+      { id: 's1', label: 'S1 우리 집 설정' }
+    ];
+    return `<div class="parent-tabs">${tabs.map((t) => `<button type="button" class="parent-tab ${t.id === active ? 'active' : ''}" data-ptab="${t.id}">${t.label}</button>`).join('')}</div>`;
+  }
+
+  function bindParentTabs(container) {
+    container.querySelectorAll('[data-ptab]').forEach((btn) => {
+      btn.addEventListener('click', () => navigate(btn.dataset.ptab));
+    });
+  }
+
+  // ---- P1: 우리 집 대시보드 (+ 부모 코인 보정 & 최근 코인 기록 10건) ----
+  function renderP1() {
+    const home = requireParentHome();
+    if (!home) return;
+    applyKidTheme(null);
+
+    const el = document.getElementById('screen-p1');
+    const wk = S.ensureCurrentWeek(home.id);
+    const kids = S.getHomeKids(home.id);
+    const homeTotal = S.getHomeWeekTotal(home.id, wk.week_id);
+    const homeGoal = Math.max(1, Number(wk.goal) || 15);
+    const homePct = Math.min(100, Math.round((homeTotal / homeGoal) * 100));
+    const pendingRewards = S.getState().reward.filter((r) => r.home_id === home.id && r.status === 'requested').length;
+
+    let detailBlock = '';
+    if (kids.length === 1) {
+      const k = kids[0];
+      const bal = S.getCoinBalance(k.id);
+      const activeDays = S.getActiveDaysInWeek(k.id, wk.week_id);
+      const lvl = S.getKidLevel(k.id);
+      detailBlock = `
+        <div class="divider"></div>
+        <div class="kpi-strip" style="margin-bottom:0;">
+          <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">${bal}</div><div class="kpi-lbl">보유 코인</div></div>
+          <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">${activeDays}일</div><div class="kpi-lbl">0분 아닌 날</div></div>
+          <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">Lv.${lvl.level}</div><div class="kpi-lbl">${esc(lvl.name)}</div></div>
+        </div>
+      `;
+    } else {
+      const rows = kids.map((k) => {
+        const weekC = S.getWeekCoins(k.id, wk.week_id);
+        const activeDays = S.getActiveDaysInWeek(k.id, wk.week_id);
+        const lvl = S.getKidLevel(k.id);
+        return `
+          <div class="sibling-row">
+            <div><strong>${esc(k.avatar)} ${esc(k.name)}</strong> <span class="muted">· ${esc(k.grade)}</span></div>
+            <div class="tabular" style="font-size:0.9rem;display:flex;gap:12px;">
+              <span>${weekC}코인</span><span>${activeDays}일</span><span class="badge">Lv.${lvl.level}</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+      detailBlock = `<div class="spacer"></div><details class="sibling-fold"><summary>우리 집 자녀별 현황 (비교 방지 · 부모만)</summary>${rows}</details>`;
+    }
+
+    // 최근 코인 원장 10건
+    const recentCoins = S.getState().coin
+      .filter((c) => c.home_id === home.id)
+      .slice(-10)
+      .reverse();
+
+    const kindLabels = { block: '카드 완료', minimum: '최소선', bonus: '보너스', cancel: '취소 보정', spend: '마켓 사용' };
+    const coinLogHtml = recentCoins.length === 0
+      ? `<p class="muted" style="margin:0;">아직 기록된 코인이 없어요.</p>`
+      : recentCoins.map((c) => {
+          const k = S.getKid(c.kid_id);
+          const sign = Number(c.delta) > 0 ? `+${c.delta}` : String(c.delta);
+          return `
+            <div class="mission-edit-item">
+              <div>
+                <div style="font-weight:700;font-size:0.9rem;">${k ? `${esc(k.avatar)} ${esc(k.name)}` : '자녀'} · ${esc(c.note || kindLabels[c.kind] || c.kind)}</div>
+                <div class="muted">${esc(S.formatDateTimeShort(c.created_at))} · ${esc(kindLabels[c.kind] || c.kind)}</div>
+              </div>
+              <span class="badge ${Number(c.delta) > 0 ? 'ok' : 'warn'} tabular">${sign}</span>
+            </div>
+          `;
+        }).join('');
+
+    el.innerHTML = `
+      ${renderParentTabs('p1')}
+      <div class="parent-grid parent-grid-2">
+        <div class="panel">
+          <div class="gauge-head">
+            <span class="gauge-title">🏠 ${esc(home.name)} (${esc(S.getWeekRangeLabel(wk.week_id))})</span>
+            <span class="gauge-num tabular" style="color:var(--parent)">${homeTotal} / ${homeGoal}</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${homePct}%;background:var(--parent);"></div></div>
+          <p class="muted" style="margin:10px 0 0;">우리 집 보상: ${esc(wk.reward_text)}</p>
+          ${kids.length === 1 ? detailBlock : ''}
+        </div>
+
+        <div class="panel" style="display:flex;flex-direction:column;justify-content:center;gap:10px;">
+          <button type="button" class="btn btn-dark btn-full" id="btn-p1-review">토요일 리뷰 시작 (30분)</button>
+          <button type="button" class="btn btn-outline btn-full" id="btn-p1-market">우리 집 마켓 승인 ${pendingRewards}건</button>
+          <button type="button" class="btn btn-outline btn-full" id="btn-p1-p2">자녀 추가 · 미션 · 친구 관리</button>
+        </div>
+      </div>
+      ${kids.length > 1 ? detailBlock : ''}
+
+      <div class="spacer"></div>
+      <div class="parent-grid parent-grid-2">
+        <div class="panel">
+          <h3 style="margin:0 0 8px;font-size:1.05rem;">부모 코인 보정 (기록 유지)</h3>
+          <p class="muted" style="margin:0 0 12px;">실수로 누른 코인은 지우지 않고 취소 행(-1)을 추가해요</p>
+          <div class="row-inline">
+            <div class="field">
+              <label>대상 자녀</label>
+              <select class="select" id="adj-kid">${kids.map((k) => `<option value="${esc(k.id)}">${esc(k.avatar)} ${esc(k.name)}</option>`).join('')}</select>
+            </div>
+            <div class="field">
+              <label>사유 메모</label>
+              <input class="input" id="adj-note" placeholder="예: 실수 취소 / 스스로 정리" />
+            </div>
+          </div>
+          <div class="row-inline">
+            <button type="button" class="btn btn-ok" id="btn-adj-bonus">+1 보너스</button>
+            <button type="button" class="btn btn-warn" id="btn-adj-cancel">-1 취소 행</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3 style="margin:0 0 12px;font-size:1.05rem;">최근 코인 기록 (10건)</h3>
+          ${coinLogHtml}
+        </div>
+      </div>
+    `;
+
+    bindParentTabs(el);
+    document.getElementById('btn-p1-review').addEventListener('click', () => navigate('p4'));
+    document.getElementById('btn-p1-market').addEventListener('click', () => navigate('p3'));
+    document.getElementById('btn-p1-p2').addEventListener('click', () => navigate('p2'));
+
+    document.getElementById('btn-adj-bonus').addEventListener('click', () => {
+      const targetKid = document.getElementById('adj-kid').value;
+      const note = document.getElementById('adj-note').value.trim();
+      S.appendParentCoin(home.id, targetKid, 'bonus', 1, note || '부모 보너스');
+      showToast('+1 보너스 코인을 기록했어요');
+      renderP1();
+    });
+
+    document.getElementById('btn-adj-cancel').addEventListener('click', () => {
+      const targetKid = document.getElementById('adj-kid').value;
+      const note = document.getElementById('adj-note').value.trim();
+      S.appendParentCoin(home.id, targetKid, 'cancel', -1, note || '실수 취소 보정');
+      showToast('-1 취소 행을 추가했어요');
+      renderP1();
+    });
+  }
+
+  // ---- 요일 체크박스 UI 헬퍼 ----
+  function renderDayCheckboxes(daysStr, prefix) {
+    const activeSet = new Set(String(daysStr || 'mon,tue,wed,thu,fri,sat').split(',').map((s) => s.trim()));
+    return `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${DAY_LIST.map((d) => `
+          <label style="display:inline-flex;align-items:center;gap:4px;padding:6px 10px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);font-size:0.84rem;cursor:pointer;">
+            <input type="checkbox" class="${prefix}-day" value="${d.key}" ${activeSet.has(d.key) ? 'checked' : ''} />
+            <span>${d.label}</span>
+          </label>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  function collectCheckedDays(rootEl, prefix) {
+    const checked = Array.from(rootEl.querySelectorAll(`.${prefix}-day:checked`)).map((el) => el.value);
+    return checked.length ? checked.join(',') : 'mon,tue,wed,thu,fri,sat';
+  }
+
+  // ---- P2: 자녀·미션(수정/삭제/요일)·최소선 수정·동기부여 인물 ----
+  function renderP2() {
+    const home = requireParentHome();
+    if (!home) return;
+    applyKidTheme(null);
+    const el = document.getElementById('screen-p2');
+    const st = S.getState();
+    const wk = S.ensureCurrentWeek(home.id);
+    const kids = S.getHomeKids(home.id);
+    let kid = kids.find((k) => k.id === p2KidId) || kids[0];
+    if (!kid) return;
+    p2KidId = kid.id;
+
+    const kidTabs = kids.map((k) => `
+      <button type="button" class="btn btn-sm ${k.id === kid.id ? 'btn-dark' : 'btn-outline'}" data-p2-kid="${esc(k.id)}">${esc(k.avatar)} ${esc(k.name)}</button>
+    `).join('');
+
+    const missions = st.mission
+      .filter((m) => m.home_id === home.id && m.kid_id === kid.id)
+      .sort((a, b) => (a.sort || 0) - (b.sort || 0));
+
+    const missionHtml = missions.map((m) => `
+      <div class="mission-edit-item ${m.active ? '' : 'inactive'}">
+        <div style="min-width:0;">
+          <div style="font-weight:800;">${esc(m.title)}</div>
+          <div class="muted">${m.minutes}분 · 코인 ${m.coin} · ${esc(formatDaysKorean(m.days))}</div>
+        </div>
+        <div style="display:flex;gap:5px;flex-shrink:0;">
+          <button type="button" class="btn btn-outline btn-sm" data-edit-m="${esc(m.id)}">수정</button>
+          <button type="button" class="btn btn-outline btn-sm" data-toggle-m="${esc(m.id)}">${m.active ? '끄기' : '켜기'}</button>
+          <button type="button" class="btn btn-outline btn-sm" data-del-m="${esc(m.id)}" style="color:var(--danger);">삭제</button>
+        </div>
+      </div>
+    `).join('');
+
+    const myBuddies = (st.buddy || []).filter((b) => b.home_id === home.id);
+    const buddyHtml = myBuddies.length === 0
+      ? `<p class="muted" style="margin:0 0 12px;">아직 추가된 친구가 없어요. 이름을 넣으면 ${esc(home.name)} 자녀 화면에만 떠요.</p>`
+      : myBuddies.map((b) => {
+          const targetName = b.kid_id === 'all' ? `${home.name} 모두` : ((S.getKid(b.kid_id) || {}).name || '자녀');
+          return `
+            <div class="mission-edit-item ${b.active ? '' : 'inactive'}">
+              <div>
+                <div style="font-weight:800;">${esc(b.avatar || '🌟')} ${esc(b.name)} <span class="badge">${esc(b.role || '친구')}</span></div>
+                <div class="muted">대상: ${esc(targetName)}</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-outline btn-sm" data-toggle-b="${esc(b.id)}">${b.active ? '숨김' : '보임'}</button>
+                <button type="button" class="btn btn-outline btn-sm" data-del-b="${esc(b.id)}">삭제</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    el.innerHTML = `
+      ${renderParentTabs('p2')}
+      <div class="parent-grid parent-grid-2">
+        <div class="panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">${kidTabs}</div>
+            <button type="button" class="btn btn-soft btn-sm" id="btn-add-kid">+ 자녀 추가</button>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+            <span class="muted">${esc(kid.grade)} · 최소선 <strong>${kid.min_minutes}분</strong> (${esc(kid.min_label)})</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-outline btn-sm" id="btn-edit-kid">자녀·최소선 수정</button>
+              ${kids.length > 1 ? `<button type="button" class="btn btn-outline btn-sm" id="btn-del-kid" style="color:var(--danger);border-color:#FECACA;">삭제</button>` : ''}
+            </div>
+          </div>
+
+          ${missionHtml || '<p class="muted">등록된 미션이 없어요. 아래에서 추가해 주세요.</p>'}
+          <div class="divider"></div>
+          <h3 style="margin:0 0 10px;font-size:1rem;">${esc(kid.name)} 새 미션 추가</h3>
+          <div class="field"><label>미션 제목</label><input class="input" id="m-new-title" placeholder="예: 수학 5문제" /></div>
+          <div class="field"><label>한 줄 설명</label><input class="input" id="m-new-detail" placeholder="예: 문제집 1세트" /></div>
+          <div class="row-inline">
+            <div class="field"><label>시간(분)</label><input class="input" id="m-new-min" type="number" min="5" max="120" value="15" /></div>
+            <div class="field"><label>코인</label><input class="input" id="m-new-coin" type="number" min="1" max="5" value="1" /></div>
+          </div>
+          <div class="field"><label>요일 (학원 있는 날은 뺄 수 있어요)</label>${renderDayCheckboxes('mon,tue,wed,thu,fri,sat', 'mnew')}</div>
+          <button type="button" class="btn btn-dark btn-full" id="btn-add-mission">미션 추가</button>
+        </div>
+
+        <div class="panel">
+          <h3 style="margin:0 0 12px;font-size:1.05rem;">${esc(home.name)} 이번 주 목표</h3>
+          <div class="field"><label>주간 목표(코인)</label><input class="input" id="wk-goal" type="number" min="5" max="200" value="${wk.goal}" /></div>
+          <div class="field"><label>우리 집 주간 보상</label><input class="input" id="wk-reward" value="${esc(wk.reward_text)}" /></div>
+          <div class="field"><label>자녀별 주간 마켓 신청 상한</label><input class="input" id="wk-cap" type="number" min="1" max="10" value="${wk.weekly_reward_cap || 2}" /></div>
+          <button type="button" class="btn btn-primary btn-full" id="btn-save-week">이번 주 목표 저장</button>
+
+          <div class="divider"></div>
+          <h3 style="margin:0 0 6px;font-size:1.05rem;">동기부여 인물 (${esc(home.name)} 전용)</h3>
+          <p class="muted" style="margin:0 0 12px;">"친구 ○○도 이만큼 했네"처럼 자녀 화면에 함께 보여줄 인물이에요</p>
+          ${buddyHtml}
+          <div class="row-inline">
+            <div class="field"><label>이름</label><input class="input" id="b-new-name" placeholder="예: 지우" /></div>
+            <div class="field">
+              <label>호칭</label>
+              <select class="select" id="b-new-role">
+                <option value="친구">친구</option><option value="언니">언니</option>
+                <option value="오빠">오빠</option><option value="형">형</option><option value="선배">선배</option>
+              </select>
+            </div>
+          </div>
+          <div class="row-inline">
+            <div class="field">
+              <label>보여줄 자녀</label>
+              <select class="select" id="b-new-kid">
+                <option value="all">${esc(home.name)} 모두</option>
+                ${kids.map((k) => `<option value="${esc(k.id)}" ${k.id === kid.id ? 'selected' : ''}>${esc(k.name)}에게만</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label>아바타</label>
+              <select class="select" id="b-new-avatar">
+                <option value="🐰">🐰 토끼</option><option value="🐻">🐻 곰</option><option value="🐧">🐧 펭귄</option>
+                <option value="🐶">🐶 강아지</option><option value="🐱">🐱 고양이</option><option value="🐼">🐼 판다</option><option value="🌟">🌟 별</option>
+              </select>
+            </div>
+          </div>
+          <button type="button" class="btn btn-dark btn-full" id="btn-add-buddy">동기부여 인물 추가</button>
+        </div>
+      </div>
+    `;
+
+    bindParentTabs(el);
+
+    el.querySelectorAll('[data-p2-kid]').forEach((b) => {
+      b.addEventListener('click', () => { p2KidId = b.dataset.p2Kid; renderP2(); });
+    });
+
+    document.getElementById('btn-add-kid').addEventListener('click', () => openAddKidModal(home));
+    document.getElementById('btn-edit-kid').addEventListener('click', () => openEditKidModal(home, kid));
+
+    const delKidBtn = document.getElementById('btn-del-kid');
+    if (delKidBtn) {
+      delKidBtn.addEventListener('click', () => {
+        openModal(`
+          <div class="modal-emoji">⚠️</div>
+          <h2 style="margin:0 0 8px;">${esc(kid.name)} 프로필을 삭제할까요?</h2>
+          <p class="muted" style="margin:0 0 20px;">${esc(kid.name)}의 미션과 코인 기록이 이 기기에서 삭제돼요</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <button type="button" class="btn btn-outline" id="dk-cancel">취소</button>
+            <button type="button" class="btn btn-dark" style="background:var(--danger);" id="dk-confirm">삭제</button>
+          </div>
+        `);
+        document.getElementById('dk-cancel').addEventListener('click', closeModal);
+        document.getElementById('dk-confirm').addEventListener('click', () => {
+          const res = S.deleteKidFromHome(home.id, kid.id);
+          closeModal();
+          if (res.ok) { p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null; showToast(`${kid.name} 프로필을 삭제했어요`); renderP2(); }
+          else showToast(res.reason || '삭제할 수 없어요');
+        });
+      });
+    }
+
+    el.querySelectorAll('[data-edit-m]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const m = st.mission.find((x) => x.id === b.dataset.editM && x.home_id === home.id);
+        if (m) openEditMissionModal(home, m);
+      });
+    });
+
+    el.querySelectorAll('[data-toggle-m]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const m = st.mission.find((x) => x.id === b.dataset.toggleM && x.home_id === home.id);
+        if (!m) return;
+        m.active = !m.active; m.updated_at = new Date().toISOString();
+        S.save([{ table: 'mission', row: m }], home.id);
+        renderP2();
+      });
+    });
+
+    el.querySelectorAll('[data-del-m]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const idx = st.mission.findIndex((x) => x.id === b.dataset.delM && x.home_id === home.id);
+        if (idx < 0) return;
+        st.mission.splice(idx, 1);
+        S.save([], home.id);
+        showToast('미션을 삭제했어요');
+        renderP2();
+      });
+    });
+
+    document.getElementById('btn-add-mission').addEventListener('click', () => {
+      const title = document.getElementById('m-new-title').value.trim();
+      const detail = document.getElementById('m-new-detail').value.trim();
+      const minutes = Number(document.getElementById('m-new-min').value) || 15;
+      const coin = Number(document.getElementById('m-new-coin').value) || 1;
+      const days = collectCheckedDays(el, 'mnew');
+      if (!title) return showToast('미션 제목을 입력해 주세요');
+      const newRow = {
+        id: S.uid('m'), home_id: home.id, kid_id: kid.id,
+        title, detail, minutes, coin, days,
+        sort: missions.length + 1, active: true, updated_at: new Date().toISOString()
+      };
+      st.mission.push(newRow);
+      S.save([{ table: 'mission', row: newRow }], home.id);
+      showToast('새 미션이 추가됐어요');
+      renderP2();
+    });
+
+    document.getElementById('btn-save-week').addEventListener('click', () => {
+      wk.goal = Number(document.getElementById('wk-goal').value) || 15;
+      wk.reward_text = document.getElementById('wk-reward').value.trim() || '우리 집 보상';
+      wk.weekly_reward_cap = Number(document.getElementById('wk-cap').value) || 2;
+      wk.updated_at = new Date().toISOString();
+      S.save([{ table: 'week', row: wk }], home.id);
+      showToast(`${home.name} 이번 주 목표를 저장했어요`);
+    });
+
+    el.querySelectorAll('[data-toggle-b]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = st.buddy.find((x) => x.id === btn.dataset.toggleB && x.home_id === home.id);
+        if (!target) return;
+        target.active = !target.active; target.updated_at = new Date().toISOString();
+        S.save([{ table: 'buddy', row: target }], home.id);
+        renderP2();
+      });
+    });
+
+    el.querySelectorAll('[data-del-b]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = st.buddy.findIndex((x) => x.id === btn.dataset.delB && x.home_id === home.id);
+        if (idx < 0) return;
+        st.buddy.splice(idx, 1);
+        S.save([], home.id);
+        showToast('동기부여 인물을 삭제했어요');
+        renderP2();
+      });
+    });
+
+    document.getElementById('btn-add-buddy').addEventListener('click', () => {
+      const name = document.getElementById('b-new-name').value.trim();
+      const role = document.getElementById('b-new-role').value;
+      const targetKidId = document.getElementById('b-new-kid').value;
+      const avatar = document.getElementById('b-new-avatar').value;
+      if (!name) return showToast('인물 이름을 입력해 주세요');
+      const row = { id: S.uid('b'), home_id: home.id, kid_id: targetKidId, name, role, avatar, active: true, updated_at: new Date().toISOString() };
+      st.buddy.push(row);
+      S.save([{ table: 'buddy', row }], home.id);
+      showToast(`${home.name} 캠프파이어에 ${role} ${name}을(를) 추가했어요`);
+      renderP2();
+    });
+  }
+
+  // ---- 미션 수정 모달 ----
+  function openEditMissionModal(home, m) {
+    openModal(`
+      <div style="text-align:left;" id="edit-m-form">
+        <h2 style="margin:0 0 12px;font-size:1.25rem;">✏️ 미션 수정</h2>
+        <div class="field"><label>미션 제목</label><input class="input" id="em-title" value="${esc(m.title)}" /></div>
+        <div class="field"><label>한 줄 설명</label><input class="input" id="em-detail" value="${esc(m.detail || '')}" /></div>
+        <div class="row-inline">
+          <div class="field"><label>시간(분)</label><input class="input" id="em-min" type="number" min="5" max="120" value="${m.minutes}" /></div>
+          <div class="field"><label>코인</label><input class="input" id="em-coin" type="number" min="1" max="5" value="${m.coin}" /></div>
+        </div>
+        <div class="field"><label>요일</label>${renderDayCheckboxes(m.days, 'emday')}</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px;">
+          <button type="button" class="btn btn-outline" id="em-cancel">취소</button>
+          <button type="button" class="btn btn-primary" id="em-save">저장</button>
+        </div>
+      </div>
+    `);
+    document.getElementById('em-cancel').addEventListener('click', closeModal);
+    document.getElementById('em-save').addEventListener('click', () => {
+      const title = document.getElementById('em-title').value.trim();
+      if (!title) return showToast('미션 제목을 입력해 주세요');
+      m.title = title;
+      m.detail = document.getElementById('em-detail').value.trim();
+      m.minutes = Number(document.getElementById('em-min').value) || 15;
+      m.coin = Number(document.getElementById('em-coin').value) || 1;
+      m.days = collectCheckedDays(document.getElementById('edit-m-form'), 'emday');
+      m.updated_at = new Date().toISOString();
+      S.save([{ table: 'mission', row: m }], home.id);
+      closeModal();
+      showToast('미션을 수정했어요');
+      renderP2();
+    });
+  }
+
+  // ---- 자녀·최소선·레벨 설정 수정 모달 ----
+  function openEditKidModal(home, kid) {
+    const lvls = Array.isArray(kid.level_names) ? kid.level_names : ['씨앗', '성장', '마스터'];
+    openModal(`
+      <div style="text-align:left;">
+        <h2 style="margin:0 0 12px;font-size:1.25rem;">⚙️ ${esc(kid.name)} 설정 수정</h2>
+        <div class="row-inline">
+          <div class="field"><label>이름</label><input class="input" id="ek-name" value="${esc(kid.name)}" /></div>
+          <div class="field"><label>학년</label><input class="input" id="ek-grade" value="${esc(kid.grade)}" /></div>
+        </div>
+        <div class="row-inline">
+          <div class="field"><label>하루 목표 블록 수</label><input class="input" id="ek-blocks" type="number" min="1" max="10" value="${kid.blocks_per_day}" /></div>
+          <div class="field"><label>최소선 시간(분)</label><input class="input" id="ek-min" type="number" min="5" max="60" value="${kid.min_minutes}" /></div>
+        </div>
+        <div class="field"><label>최소선 안내 문구</label><input class="input" id="ek-min-label" value="${esc(kid.min_label || '')}" /></div>
+        <div class="field"><label>레벨 이름 3개 (쉼표로 구분)</label><input class="input" id="ek-levels" value="${esc(lvls.join(', '))}" /></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px;">
+          <button type="button" class="btn btn-outline" id="ek-cancel">취소</button>
+          <button type="button" class="btn btn-primary" id="ek-save">저장</button>
+        </div>
+      </div>
+    `);
+    document.getElementById('ek-cancel').addEventListener('click', closeModal);
+    document.getElementById('ek-save').addEventListener('click', () => {
+      const name = document.getElementById('ek-name').value.trim();
+      if (!name) return showToast('이름을 입력해 주세요');
+      kid.name = name;
+      kid.grade = document.getElementById('ek-grade').value.trim() || kid.grade;
+      kid.blocks_per_day = Number(document.getElementById('ek-blocks').value) || 3;
+      kid.min_minutes = Number(document.getElementById('ek-min').value) || 10;
+      kid.min_label = document.getElementById('ek-min-label').value.trim();
+      const parsedLvls = document.getElementById('ek-levels').value.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parsedLvls.length >= 3) kid.level_names = parsedLvls.slice(0, 3);
+      kid.updated_at = new Date().toISOString();
+      S.save([{ table: 'kid', row: kid }], home.id);
+      closeModal();
+      showToast(`${kid.name} 설정을 저장했어요`);
+      renderP2();
+    });
+  }
+
+  function openAddKidModal(home) {
+    const stageOptions = Object.keys(S.STAGE_PRESETS).map((k) => `<option value="${k}">${esc(S.STAGE_PRESETS[k].label)}</option>`).join('');
+    const colorOptions = S.THEME_PRESETS.map((c, idx) => `<option value="${c.color}" ${idx === 1 ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+
+    openModal(`
+      <div style="text-align:left;">
+        <h2 style="margin:0 0 6px;font-size:1.3rem;">👶 ${esc(home.name)} 자녀 추가</h2>
+        <p class="muted" style="margin:0 0 14px;">학년에 맞는 기본 미션과 보드가 자동으로 만들어져요.</p>
+        <div class="row-inline">
+          <div class="field"><label>자녀 이름</label><input class="input" id="ak-name" placeholder="예: 준서" /></div>
+          <div class="field"><label>학년 표기</label><input class="input" id="ak-grade" placeholder="예: 초2" /></div>
+        </div>
+        <div class="field"><label>단계 (보드·최소선 기준)</label><select class="select" id="ak-stage">${stageOptions}</select></div>
+        <div class="row-inline">
+          <div class="field">
+            <label>아바타</label>
+            <select class="select" id="ak-avatar">
+              <option value="🐰">🐰 토끼</option><option value="🐻">🐻 곰</option><option value="🐧">🐧 펭귄</option>
+              <option value="🦁">🦁 사자</option><option value="🦊">🦊 여우</option><option value="🦉">🦉 부엉이</option>
+              <option value="🐶">🐶 강아지</option><option value="🐱">🐱 고양이</option><option value="🐼">🐼 판다</option>
+            </select>
+          </div>
+          <div class="field"><label>테마 색</label><select class="select" id="ak-color">${colorOptions}</select></div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px;">
+          <button type="button" class="btn btn-outline" id="ak-cancel">취소</button>
+          <button type="button" class="btn btn-primary" id="ak-submit">추가하기</button>
+        </div>
+      </div>
+    `);
+    document.getElementById('ak-cancel').addEventListener('click', closeModal);
+    document.getElementById('ak-submit').addEventListener('click', () => {
+      const name = document.getElementById('ak-name').value.trim();
+      if (!name) return showToast('자녀 이름을 입력해 주세요');
+      const createdKid = S.addKidToHome(home.id, {
+        name, grade: document.getElementById('ak-grade').value.trim(),
+        stage: document.getElementById('ak-stage').value,
+        avatar: document.getElementById('ak-avatar').value,
+        color: document.getElementById('ak-color').value
+      });
+      p2KidId = createdKid.id;
+      closeModal();
+      showToast(`${home.name}에 ${createdKid.name}을(를) 추가했어요`);
+      renderP2();
+    });
+  }
+
+  // ---- P3: 마켓 승인 ----
+  function renderP3() {
+    const home = requireParentHome();
+    if (!home) return;
+    applyKidTheme(null);
+    const el = document.getElementById('screen-p3');
+    const st = S.getState();
+    const kids = S.getHomeKids(home.id);
+    const myRewards = st.reward.filter((r) => r.home_id === home.id);
+    const pending = myRewards.filter((r) => r.status === 'requested');
+    const hp = S.getHomePref(home.id);
+
+    const pendingHtml = pending.length === 0
+      ? `<p class="muted" style="margin:0;">대기 중인 신청이 없어요</p>`
+      : pending.map((r) => {
+          const reqKid = S.getKid(r.requested_by);
+          return `
+            <div class="mission-edit-item">
+              <div>
+                <div style="font-weight:800;">${esc(r.name)} (${r.price}코인)</div>
+                <div class="muted">${reqKid ? `${esc(reqKid.avatar)} ${esc(reqKid.name)}` : '자녀'} · ${esc(S.formatDateTimeShort(r.requested_at))}</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-ok btn-sm" data-approve="${esc(r.id)}">승인</button>
+                <button type="button" class="btn btn-outline btn-sm" data-hold="${esc(r.id)}">보류</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    const catalogHtml = myRewards.map((r) => {
+      const targetLbl = !r.target_kid_id || r.target_kid_id === 'all' ? '모두' : ((S.getKid(r.target_kid_id) || {}).name || '자녀');
+      return `
+        <div class="mission-edit-item">
+          <div>
+            <div style="font-weight:800;">${esc(r.name)} <span class="badge">${esc(targetLbl)}</span></div>
+            <div class="muted tabular">🪙 ${r.price}코인 · 상태: ${esc(r.status)}</div>
+          </div>
+          ${r.status === 'approved' ? `<button type="button" class="btn btn-outline btn-sm" data-reset-r="${esc(r.id)}">다시 열기</button>` : ''}
+        </div>
+      `;
+    }).join('');
+
+    el.innerHTML = `
+      ${renderParentTabs('p3')}
+      <div class="parent-grid parent-grid-2">
+        <div class="panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:1.05rem;">${esc(home.name)} 승인 대기</h3>
+            <label style="font-size:0.8rem;display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="chk-market-test" ${hp.marketTestMode ? 'checked' : ''} />
+              토요일 외 임시 열기
+            </label>
+          </div>
+          ${pendingHtml}
+        </div>
+
+        <div class="panel">
+          <h3 style="margin:0 0 12px;font-size:1.05rem;">${esc(home.name)} 마켓 가격표</h3>
+          ${catalogHtml}
+          <div class="divider"></div>
+          <div class="field"><label>새 물건 이름</label><input class="input" id="r-new-name" placeholder="예: 영화 선택권" /></div>
+          <div class="row-inline">
+            <div class="field"><label>가격(코인)</label><input class="input" id="r-new-price" type="number" min="1" max="50" value="5" /></div>
+            <div class="field">
+              <label>대상 자녀</label>
+              <select class="select" id="r-new-target">
+                <option value="all">${esc(home.name)} 모두</option>
+                ${kids.map((k) => `<option value="${esc(k.id)}">${esc(k.name)} 전용</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <button type="button" class="btn btn-dark btn-full" id="btn-add-reward">우리 집 마켓에 추가</button>
+        </div>
+      </div>
+    `;
+
+    bindParentTabs(el);
+    document.getElementById('chk-market-test').addEventListener('change', (e) => {
+      S.updateHomePref(home.id, { marketTestMode: e.target.checked });
+      showToast(e.target.checked ? '우리 집 마켓 임시 열림을 켰어요' : '토요일에만 열리도록 돌아왔어요');
+    });
+    el.querySelectorAll('[data-approve]').forEach((b) => {
+      b.addEventListener('click', () => { S.approveReward(b.dataset.approve, home.id); showToast('승인하고 코인 사용(spend) 행을 기록했어요'); renderP3(); });
+    });
+    el.querySelectorAll('[data-hold]').forEach((b) => {
+      b.addEventListener('click', () => { S.holdReward(b.dataset.hold, home.id); showToast('보류하고 다시 열린 상태로 돌렸어요'); renderP3(); });
+    });
+    el.querySelectorAll('[data-reset-r]').forEach((b) => {
+      b.addEventListener('click', () => { S.resetRewardForNextWeek(b.dataset.resetR, home.id); showToast('다음 주 마켓에 다시 열었어요'); renderP3(); });
+    });
+    document.getElementById('btn-add-reward').addEventListener('click', () => {
+      const name = document.getElementById('r-new-name').value.trim();
+      const price = Number(document.getElementById('r-new-price').value) || 5;
+      const targetKidId = document.getElementById('r-new-target').value;
+      if (!name) return showToast('물건 이름을 입력해 주세요');
+      const newRow = {
+        id: S.uid('r'), home_id: home.id, target_kid_id: targetKidId,
+        name, price, status: 'open', requested_by: '', requested_at: '', approved_at: '', updated_at: new Date().toISOString()
+      };
+      st.reward.push(newRow);
+      S.save([{ table: 'reward', row: newRow }], home.id);
+      showToast(`${home.name} 마켓 가격표에 추가했어요`);
+      renderP3();
+    });
+  }
+
+  // ---- P4: 주간 리뷰 ----
+  function renderP4() {
+    const home = requireParentHome();
+    if (!home) return;
+    applyKidTheme(null);
+    const el = document.getElementById('screen-p4');
+    const st = S.getState();
+    const wk = S.ensureCurrentWeek(home.id);
+    const kids = S.getHomeKids(home.id);
+
+    const cardsHtml = kids.map((kid) => {
+      const existing = st.review.find((rv) => rv.home_id === home.id && rv.week_id === wk.week_id && rv.kid_id === kid.id) || { good: '', change: '', reward: '' };
+      return `
+        <div class="panel">
+          <h3 style="margin:0 0 12px;">${esc(kid.avatar)} ${esc(kid.name)} <span class="muted">(${esc(kid.grade)})</span></h3>
+          <div class="field"><label>잘한 것</label><textarea class="textarea" data-rv-kid="${esc(kid.id)}" data-rv-field="good" placeholder="이번 주 스스로 해낸 것">${esc(existing.good)}</textarea></div>
+          <div class="field"><label>바꿀 것</label><textarea class="textarea" data-rv-kid="${esc(kid.id)}" data-rv-field="change" placeholder="다음 주 조정할 한 가지">${esc(existing.change)}</textarea></div>
+          <div class="field"><label>고른 보상</label><input class="input" data-rv-kid="${esc(kid.id)}" data-rv-field="reward" value="${esc(existing.reward)}" placeholder="이번 주 고른 보상" /></div>
+        </div>
+      `;
+    }).join('');
+
+    const gridClass = kids.length >= 3 ? 'parent-grid-3' : kids.length === 2 ? 'parent-grid-2' : '';
+
+    el.innerHTML = `
+      ${renderParentTabs('p4')}
+      <div class="review-timer-bar">
+        <div>
+          <div style="font-size:0.8rem;opacity:0.8;">${esc(home.name)} 토요일 주간 리뷰</div>
+          <div class="tabular" id="rv-clock" style="font-size:1.7rem;font-weight:900;">${formatMmSs(reviewRemainingSec * 1000)}</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn btn-outline btn-sm" style="background:rgba(255,255,255,0.14);color:#fff;border-color:rgba(255,255,255,0.28);" id="btn-rv-toggle">${reviewRunning ? '잠깐 멈춤' : '타이머 시작'}</button>
+          <button type="button" class="btn btn-outline btn-sm" style="background:transparent;color:#fff;border-color:rgba(255,255,255,0.28);" id="btn-rv-reset">초기화</button>
+        </div>
+      </div>
+
+      <div class="parent-grid ${gridClass}">${cardsHtml}</div>
+      <div class="spacer"></div>
+      <button type="button" class="btn btn-dark btn-full" id="btn-save-review">${esc(home.name)} 리뷰 저장</button>
+    `;
+
+    bindParentTabs(el);
+    document.getElementById('btn-rv-toggle').addEventListener('click', () => {
+      if (reviewRunning) { reviewRunning = false; clearInterval(reviewTimerInterval); }
+      else {
+        reviewRunning = true;
+        reviewTimerInterval = setInterval(() => {
+          reviewRemainingSec = Math.max(0, reviewRemainingSec - 1);
+          const clock = document.getElementById('rv-clock');
+          if (clock) clock.textContent = formatMmSs(reviewRemainingSec * 1000);
+          if (reviewRemainingSec === 0) { reviewRunning = false; clearInterval(reviewTimerInterval); }
+        }, 1000);
+      }
+      renderP4();
+    });
+    document.getElementById('btn-rv-reset').addEventListener('click', () => { reviewRunning = false; clearInterval(reviewTimerInterval); reviewRemainingSec = 30 * 60; renderP4(); });
+    document.getElementById('btn-save-review').addEventListener('click', () => {
+      const changed = [];
+      const nowIso = new Date().toISOString();
+      kids.forEach((kid) => {
+        const good = el.querySelector(`[data-rv-kid="${kid.id}"][data-rv-field="good"]`).value.trim();
+        const change = el.querySelector(`[data-rv-kid="${kid.id}"][data-rv-field="change"]`).value.trim();
+        const reward = el.querySelector(`[data-rv-kid="${kid.id}"][data-rv-field="reward"]`).value.trim();
+        const id = `rv_${wk.week_id}_${kid.id}`;
+        let row = st.review.find((r) => r.id === id);
+        if (!row) { row = { id, home_id: home.id, week_id: wk.week_id, kid_id: kid.id, good, change, reward, updated_at: nowIso }; st.review.push(row); }
+        else Object.assign(row, { good, change, reward, updated_at: nowIso });
+        changed.push({ table: 'review', row });
+      });
+      S.save(changed, home.id);
+      showToast(`${home.name} 주간 리뷰가 저장됐어요`);
+    });
+  }
+
+  // ---- S1: 우리 집 설정 (+ 3초 기기 연결 코드 복사) ----
+  function renderS1() {
+    const home = requireParentHome();
+    if (!home) return;
+    applyKidTheme(null);
+    const el = document.getElementById('screen-s1');
+    const pref = S.getLocalPref();
+    const hp = S.getHomePref(home.id);
+    const sync = S.getSyncStatus(home.id);
+    const isLockedToThisHome = pref.lockedHomeId === home.id;
+
+    const statusBadge = sync.level === 'ok'
+      ? `<span class="badge ok">정상</span>`
+      : sync.level === 'warn'
+        ? `<span class="badge danger">3일 이상 실패 · 백업 권장</span>`
+        : sync.level === 'pending'
+          ? `<span class="badge warn">전송 대기 ${sync.pending}건</span>`
+          : `<span class="badge">이 기기만 저장 중</span>`;
+
+    el.innerHTML = `
+      ${renderParentTabs('s1')}
+      <div class="parent-grid parent-grid-2">
+        <div class="panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;">
+            <h3 style="margin:0;font-size:1.05rem;">${esc(home.name)} 시트 동기화</h3>
+            ${statusBadge}
+          </div>
+          <p class="muted" style="margin:0 0 14px;">
+            마지막 동기화: <strong>${esc(S.formatDateTimeShort(sync.lastSyncAt))}</strong><br/>
+            보내지 못한 기록: <strong class="tabular">${sync.pending}건</strong>
+            ${sync.lastSyncError ? `<br/><span style="color:var(--danger)">최근 오류: ${esc(sync.lastSyncError)}</span>` : ''}
+          </p>
+          <div class="field"><label>${esc(home.name)} 전용 가정 코드</label><input class="input" id="s1-code" value="${esc(hp.familyCode)}" placeholder="우리 집 전용 짧은 열쇠" /></div>
+          <div class="field"><label>${esc(home.name)} Apps Script 웹앱 주소 (https://)</label><input class="input" id="s1-url" value="${esc(hp.scriptUrl)}" placeholder="https://script.google.com/macros/s/.../exec" /></div>
+          <div class="field"><label>이 기기 이름</label><input class="input" id="s1-device" value="${esc(hp.deviceName)}" placeholder="예: ${esc(home.name)} 패드" /></div>
+          <div class="row-inline">
+            <button type="button" class="btn btn-dark" id="btn-s1-save">설정 저장</button>
+            <button type="button" class="btn btn-primary" id="btn-s1-sync">지금 동기화</button>
+          </div>
+          <div class="divider"></div>
+          <h3 style="margin:0 0 6px;font-size:1rem;">새 패드·폰 3초 연결</h3>
+          <p class="muted" style="margin:0 0 10px;">긴 시트 주소를 손으로 치지 않고, 코드 한 번 복사로 다른 기기에 똑같이 세팅해요.</p>
+          <button type="button" class="btn btn-soft btn-full" id="btn-copy-pair">🔗 기기 연결 코드 복사</button>
+        </div>
+
+        <div class="panel">
+          <h3 style="margin:0 0 12px;font-size:1.05rem;">${esc(home.name)} 기기 · 보안 · 백업</h3>
+          <div class="field"><label>우리 집 이름</label><input class="input" id="s1-home-name" value="${esc(home.name)}" /></div>
+          <div class="field">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--ink);">
+              <input type="checkbox" id="s1-lock-home" ${isLockedToThisHome ? 'checked' : ''} />
+              이 기기를 <strong>${esc(home.name)} 전용</strong>으로 고정 (다른 가정 숨김)
+            </label>
+          </div>
+          <div class="field">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--ink);">
+              <input type="checkbox" id="s1-campfire" ${hp.showCampfire !== false ? 'checked' : ''} />
+              K1 오늘 화면에 함께하는 캠프파이어 표시
+            </label>
+          </div>
+          <div class="field"><label>${esc(home.name)} 부모 PIN 변경 (4자리)</label><input class="input" id="s1-pin" maxlength="4" inputmode="numeric" placeholder="새 4자리 숫자 (비우면 유지)" /></div>
+          <div class="divider"></div>
+          <button type="button" class="btn btn-outline btn-full" id="btn-export-json">${esc(home.name)} 백업 내보내기 (JSON)</button>
+          <div class="spacer"></div>
+          <label class="btn btn-outline btn-full" style="cursor:pointer;">
+            ${esc(home.name)} 백업 복구 가져오기 (JSON)
+            <input type="file" id="input-import-json" accept="application/json" style="display:none;" />
+          </label>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-outline btn-full" id="btn-del-home" style="color:var(--danger);border-color:#FECACA;">이 기기에서 ${esc(home.name)} 삭제</button>
+        </div>
+      </div>
+    `;
+
+    bindParentTabs(el);
+
+    document.getElementById('btn-copy-pair').addEventListener('click', () => {
+      try {
+        const code = S.encodePairCode(home.id);
+        copyTextSafe(code).then(() => showToast('연결 코드를 복사했어요! 새 기기에서 붙여넣으세요'));
+        openModal(`
+          <div style="text-align:left;">
+            <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 ${esc(home.name)} 기기 연결 코드</h2>
+            <p class="muted" style="margin:0 0 10px;">새 기기에서 앱을 열고 <strong>연결 코드 불러오기</strong>에 아래 코드를 붙여넣으세요.</p>
+            <textarea class="textarea" readonly id="pair-out-text" style="font-size:0.75rem;">${esc(code)}</textarea>
+            <div class="spacer"></div>
+            <button type="button" class="btn btn-primary btn-full" id="pair-out-close">확인</button>
+          </div>
+        `);
+        document.getElementById('pair-out-close').addEventListener('click', closeModal);
+      } catch (err) {
+        showToast('연결 코드를 만들지 못했어요');
+      }
+    });
+
+    document.getElementById('btn-s1-save').addEventListener('click', () => {
+      const newHomeName = document.getElementById('s1-home-name').value.trim();
+      if (newHomeName && newHomeName !== home.name) {
+        home.name = newHomeName; home.updated_at = new Date().toISOString();
+        S.save([{ table: 'home', row: home }], home.id);
+      }
+      const homePatch = {
+        familyCode: document.getElementById('s1-code').value.trim(),
+        scriptUrl: document.getElementById('s1-url').value.trim(),
+        deviceName: document.getElementById('s1-device').value.trim() || `${home.name} 기기`,
+        showCampfire: document.getElementById('s1-campfire').checked
+      };
+      const newPin = document.getElementById('s1-pin').value.trim();
+      if (newPin) {
+        if (!/^\d{4}$/.test(newPin)) return showToast('PIN은 숫자 4자리여야 해요');
+        homePatch.parentPin = newPin;
+      }
+      S.updateHomePref(home.id, homePatch);
+
+      const lockChecked = document.getElementById('s1-lock-home').checked;
+      if (lockChecked) S.updateLocalPref({ lockedHomeId: home.id });
+      else if (pref.lockedHomeId === home.id) S.updateLocalPref({ lockedHomeId: '' });
+
+      showToast(`${home.name} 설정을 저장했어요`);
+      renderS1();
+    });
+
+    document.getElementById('btn-s1-sync').addEventListener('click', async () => {
+      S.updateHomePref(home.id, {
+        familyCode: document.getElementById('s1-code').value.trim(),
+        scriptUrl: document.getElementById('s1-url').value.trim(),
+        deviceName: document.getElementById('s1-device').value.trim() || `${home.name} 기기`
+      });
+      if (!S.canSync(home.id)) return showToast('가정 코드와 https:// 웹앱 주소를 먼저 입력해 주세요');
+      showToast('동기화 확인 중...');
+      const res = await S.sync(home.id);
+      if (res.ok) showToast(`${home.name} 시트와 동기화를 마쳤어요`);
+      else showToast('연결이 안 되어 이 기기에 안전하게 보관 중이에요');
+      renderS1();
+    });
+
+    document.getElementById('btn-export-json').addEventListener('click', () => {
+      const blob = new Blob([S.exportBackupJson(home.id)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = `${home.name}_backup_${S.formatDateLocal(new Date())}.json`;
+      document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      showToast(`${home.name} 백업 파일을 내려받았어요`);
+    });
+
+    document.getElementById('input-import-json').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try { S.importBackupJson(String(reader.result), home.id); showToast(`${home.name} 백업 기록을 복구했어요`); renderS1(); }
+        catch (err) { showToast(err && err.message ? err.message : '백업 파일을 읽지 못했어요'); }
+      };
+      reader.readAsText(file);
+    });
+
+    document.getElementById('btn-del-home').addEventListener('click', () => {
+      openModal(`
+        <div class="modal-emoji">⚠️</div>
+        <h2 style="margin:0 0 8px;">${esc(home.name)}을(를) 삭제할까요?</h2>
+        <p class="muted" style="margin:0 0 20px;">이 기기에 저장된 ${esc(home.name)}의 모든 자녀·미션·기록이 삭제돼요</p>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="dh-cancel">취소</button>
+          <button type="button" class="btn btn-dark" style="background:var(--danger);" id="dh-confirm">삭제</button>
+        </div>
+      `);
+      document.getElementById('dh-cancel').addEventListener('click', closeModal);
+      document.getElementById('dh-confirm').addEventListener('click', () => {
+        S.deleteHome(home.id);
+        activeParentHomeId = null;
+        closeModal();
+        showToast(`${home.name}을(를) 삭제했어요`);
+        navigate('k0');
+      });
+    });
+  }
+
+  function render() {
+    renderTopbar();
+    showScreen(currentRoute);
+    switch (currentRoute) {
+      case 'k0': renderK0(); break;
+      case 'k1': renderK1(); break;
+      case 'k2': renderK2(); break;
+      case 'k4': renderK4(); break;
+      case 'k5': renderK5(); break;
+      case 'p1': renderP1(); break;
+      case 'p2': renderP2(); break;
+      case 'p3': renderP3(); break;
+      case 'p4': renderP4(); break;
+      case 's1': renderS1(); break;
+      default: currentRoute = 'k0'; showScreen('k0'); renderK0(); break;
+    }
+  }
+
+  function init() {
+    S.load();
+    document.querySelectorAll('.nav-tab').forEach((tab) => {
+      tab.addEventListener('click', () => navigate(tab.dataset.nav));
+    });
+    document.getElementById('modal-backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'modal-backdrop') closeModal();
+    });
+    window.addEventListener('hashchange', () => {
+      const next = (location.hash || '').replace(/^#\//, '');
+      if (next && next !== currentRoute) { currentRoute = next; render(); }
+    });
+    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+
+    const pref = S.getLocalPref();
+    const initialHash = (location.hash || '').replace(/^#\//, '');
+    if (initialHash) {
+      currentRoute = initialHash;
+    } else if (pref.lockedHomeId && S.getHome(pref.lockedHomeId)) {
+      const homeKids = S.getHomeKids(pref.lockedHomeId);
+      if (homeKids.length === 1) { activeKidId = homeKids[0].id; currentRoute = 'k1'; }
+      else currentRoute = 'k0';
+    } else {
+      currentRoute = 'k0';
+    }
+
+    render();
+
+    window.addEventListener('online', () => {
+      const kid = activeKidId ? S.getKid(activeKidId) : null;
+      const hid = (kid && kid.home_id) || activeParentHomeId || pref.lockedHomeId;
+      if (hid && S.canSync(hid)) S.sync(hid).then(() => renderTopbar()).catch(() => {});
+    });
+
+    const initKid = activeKidId ? S.getKid(activeKidId) : null;
+    const initHome = (initKid && initKid.home_id) || pref.lockedHomeId;
+    if (initHome && S.canSync(initHome)) {
+      S.sync(initHome).then((r) => { if (r && r.ok) render(); }).catch(() => {});
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#4F46E5" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="오늘의 미션" />
+  <title>오늘의 미션 · 자기주도 학습</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar" id="topbar">
+      <div class="topbar-left" id="topbar-left"></div>
+      <div class="topbar-right" id="topbar-right"></div>
+    </header>
+
+    <section class="screen" id="screen-k0"></section>
+    <section class="screen" id="screen-k1"></section>
+    <section class="screen" id="screen-k2"></section>
+    <section class="screen" id="screen-k4"></section>
+    <section class="screen" id="screen-k5"></section>
+    <section class="screen" id="screen-p1"></section>
+    <section class="screen" id="screen-p2"></section>
+    <section class="screen" id="screen-p3"></section>
+    <section class="screen" id="screen-p4"></section>
+    <section class="screen" id="screen-s1"></section>
+  </div>
+
+  <nav class="kid-nav" id="kid-nav" aria-label="아이 메뉴">
+    <div class="kid-nav-inner">
+      <button type="button" class="nav-tab" data-nav="k1">
+        <span class="nav-ico">🃏</span>
+        <span>오늘</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="k4">
+        <span class="nav-ico">⭐</span>
+        <span>내 보드</span>
+      </button>
+      <button type="button" class="nav-tab" data-nav="k5">
+        <span class="nav-ico">🎁</span>
+        <span>마켓</span>
+      </button>
+    </div>
+  </nav>
+
+  <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card" id="modal-card"></div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="store.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
