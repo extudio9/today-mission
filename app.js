@@ -326,9 +326,35 @@
     }
   }
 
+  let _wakeLockSentinel = null;
+  async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+    if (_wakeLockSentinel && !_wakeLockSentinel.released) return;
+    try {
+      _wakeLockSentinel = await navigator.wakeLock.request('screen');
+      _wakeLockSentinel.addEventListener('release', () => { _wakeLockSentinel = null; });
+    } catch (_) { _wakeLockSentinel = null; }
+  }
+  async function releaseWakeLock() {
+    if (!_wakeLockSentinel) return;
+    try { await _wakeLockSentinel.release(); } catch (_) {}
+    _wakeLockSentinel = null;
+  }
+
   function clearTimerLoop() {
     if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+    releaseWakeLock();
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && currentRoute === 'k2' && activeCardId) {
+      const c = S.getState().day_card.find((x) => x.id === activeCardId);
+      if (c && c.status === 'running' && !c.paused_at) {
+        requestWakeLock();
+        renderK2();
+      }
+    }
+  });
 
   function navigate(route) {
     clearTimerLoop();
@@ -508,11 +534,21 @@
         <div class="parent-entry-wrap" style="gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn btn-primary" id="btn-create-home" style="padding:12px 24px;border-radius:999px;">+ 우리 집 만들기</button>
           <button type="button" class="btn btn-outline" id="btn-k0-pair" style="padding:12px 20px;border-radius:999px;">🔗 연결 코드 불러오기</button>
+          ${S.hasDemoHomes() && S.hasRealHomes() ? `<button type="button" class="btn btn-outline btn-sm" id="btn-k0-clear-demo" style="padding:10px 16px;border-radius:999px;color:#64748b;">체험용 예시(현소채) 숨기기</button>` : ''}
         </div>
       `;
 
       document.getElementById('btn-create-home').addEventListener('click', openCreateHomeModal);
       document.getElementById('btn-k0-pair').addEventListener('click', openPairImportModal);
+      const btnClearDemo = document.getElementById('btn-k0-clear-demo');
+      if (btnClearDemo) {
+        btnClearDemo.addEventListener('click', () => {
+          if (!confirm('체험용 예시(채훈네·소예네·현욱네)를 목록에서 지울까요? 우리 집 기록은 그대로 유지됩니다.')) return;
+          S.removeDemoHomes();
+          showToast('체험용 예시를 정리했어요');
+          renderK0();
+        });
+      }
     }
 
     el.querySelectorAll('[data-kid-id]').forEach((btn) => {
@@ -707,7 +743,24 @@
       `;
     }).join('');
 
+    const streakDays = S.getKidStreak(kid.id);
+    const weekStamps = S.getKidWeekStamps(kid.id);
+    const stampBarHtml = `
+      <div class="week-stamp-bar">
+        <div class="streak-pill">${streakDays > 0 ? `🔥 ${streakDays}일 연속` : '🌱 오늘 시작!'}</div>
+        <div class="week-stamp-row">
+          ${weekStamps.map((stDay) => `
+            <div class="week-stamp ${stDay.achieved ? 'done' : ''} ${stDay.isToday ? 'today' : ''}" title="${stDay.label}요일">
+              <span class="week-stamp-lbl">${stDay.label}</span>
+              <span class="week-stamp-dot">${stDay.achieved ? '★' : '·'}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
     el.innerHTML = `
+      ${stampBarHtml}
       <div class="kid-layout">
         <div>
           <div class="section-label">
@@ -948,13 +1001,39 @@
 
     tick();
     clearTimerLoop();
+    if (!isPaused) requestWakeLock();
     timerInterval = setInterval(tick, 500);
 
-    document.getElementById('btn-timer-done').addEventListener('click', () => {
+    function finishCardNow() {
       clearTimerLoop();
       const res = S.completeCard(card.id);
       if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '다 했어');
       else navigate('k1');
+    }
+
+    document.getElementById('btn-timer-done').addEventListener('click', () => {
+      const latest = S.getState().day_card.find((c) => c.id === card.id) || card;
+      const targetSec = Math.max(60, (Number(latest.minutes) || 15) * 60);
+      const remMs = getCardRemainingMs(latest);
+      const elapsedSec = Math.max(0, Math.floor((targetSec * 1000 - remMs) / 1000));
+      const minGuardSec = Math.min(60, Math.floor(targetSec * 0.25));
+      if (hp.confirmEarlyDone !== false && elapsedSec < minGuardSec) {
+        openModal(`
+          <div style="text-align:center;">
+            <div style="font-size:2.4rem;margin-bottom:6px;">⏱️</div>
+            <h2 style="margin:0 0 8px;font-size:1.2rem;">벌써 다 했어?</h2>
+            <p class="muted" style="margin:0 0 18px;">아직 <strong>${elapsedSec}초</strong>밖에 안 지났어요!<br/>정말 집중해서 끝냈나요?</p>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <button type="button" class="btn btn-outline" id="early-keep">계속 할래요</button>
+              <button type="button" class="btn btn-primary" id="early-ok">네, 다 했어요!</button>
+            </div>
+          </div>
+        `);
+        document.getElementById('early-keep').addEventListener('click', () => { closeModal(); requestWakeLock(); });
+        document.getElementById('early-ok').addEventListener('click', () => { closeModal(); finishCardNow(); });
+        return;
+      }
+      finishCardNow();
     });
 
     document.getElementById('btn-timer-pause').addEventListener('click', () => {
@@ -1206,7 +1285,8 @@
         kidId: kid.id,
         homeId: kid.home_id,
         kidName: kid.name,
-        coins: S.getCoinBalance(kid.id)
+        coins: S.getCoinBalance(kid.id),
+        avatarState: S.parseAvatarState(kid.avatar_state)
       }, '*');
     } catch (_) {}
   }
@@ -1230,6 +1310,8 @@
     if (!d || typeof d !== 'object') return;
     if (d.type === 'TM_READY') {
       postKidToAvatarFrame();
+    } else if (d.type === 'TM_AVATAR_STATE_SAVE' && d.kidId && d.avatarStateJson) {
+      S.saveKidAvatarState(d.kidId, d.avatarStateJson, d.updatedAt);
     } else if (d.type === 'TM_COIN_DELTA' && activeKidId) {
       const kid = S.getKid(activeKidId);
       if (!kid) return;
@@ -1601,7 +1683,9 @@
       const minDone = S.getTodayMinimumDone(targetKid.id);
       const curBal = S.getCoinBalance(targetKid.id);
       const statusMeta = {
+        planned: { label: '대기', cls: '' },
         ready: { label: '대기', cls: '' },
+        running: { label: '진행 중', cls: 'warn' },
         in_progress: { label: '진행 중', cls: 'warn' },
         done: { label: '완료', cls: 'ok' }
       };
@@ -1609,11 +1693,11 @@
       const cardsHtml = todayCards.length === 0
         ? `<p class="muted" style="margin:8px 0;">오늘 배정된 미션 카드가 없어요.</p>`
         : todayCards.map((c) => {
-            const st = statusMeta[c.status] || statusMeta.ready;
+            const st = statusMeta[c.status] || statusMeta.planned;
             const mins = Math.floor((Number(c.elapsed_sec) || 0) / 60);
             const actionBtns = c.status === 'done'
               ? `<button type="button" class="btn btn-sm btn-outline" data-card-reset="${esc(c.id)}">되돌리기</button>`
-              : c.status === 'in_progress'
+              : (c.status === 'running' || c.status === 'in_progress')
                 ? `<button type="button" class="btn btn-sm btn-ok" data-card-done="${esc(c.id)}">완료 처리</button>
                    <button type="button" class="btn btn-sm btn-outline" data-card-reset="${esc(c.id)}">초기화</button>`
                 : `<button type="button" class="btn btn-sm btn-ok" data-card-done="${esc(c.id)}">완료 처리</button>`;
@@ -2535,7 +2619,23 @@
       if (next && next !== currentRoute) { currentRoute = next; render(); }
     });
     if ('serviceWorker' in navigator && location.protocol === 'https:') {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      const hadController = !!navigator.serviceWorker.controller;
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || swReloading) return;
+        swReloading = true;
+        showToast('새 버전이 적용되어 화면을 새로고침해요');
+        setTimeout(() => location.reload(), 650);
+      });
+      navigator.serviceWorker.register('./sw.js').then((reg) => {
+        let lastSwCheck = Date.now();
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible' && Date.now() - lastSwCheck > 15 * 60 * 1000) {
+            lastSwCheck = Date.now();
+            reg.update().catch(() => {});
+          }
+        });
+      }).catch(() => {});
     }
 
     const pref = S.getLocalPref();

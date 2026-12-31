@@ -510,10 +510,14 @@
       if (table === 'coin') return;
       const existing = list[idx];
       if (table === 'day_card') {
-        const rankIn = CARD_STATUS_RANK[row.status] ?? 0;
-        const rankEx = CARD_STATUS_RANK[existing.status] ?? 0;
-        if (rankIn > rankEx || (rankIn === rankEx && (row.updated_at || '') > (existing.updated_at || ''))) {
+        const inTs = row.updated_at ? Date.parse(row.updated_at) || 0 : 0;
+        const exTs = existing.updated_at ? Date.parse(existing.updated_at) || 0 : 0;
+        if (inTs > exTs) {
           list[idx] = Object.assign({}, existing, row); merged++;
+        } else if (inTs === exTs) {
+          const rankIn = CARD_STATUS_RANK[row.status] ?? 0;
+          const rankEx = CARD_STATUS_RANK[existing.status] ?? 0;
+          if (rankIn > rankEx) { list[idx] = Object.assign({}, existing, row); merged++; }
         }
         return;
       }
@@ -697,9 +701,8 @@
 
   function getTodayMinimumDone(kidId) {
     const today = formatDateLocal(new Date());
-    return getState().coin.some(
-      (c) => c.kid_id === kidId && (c.kind === 'minimum' || c.kind === 'block') && Number(c.delta) > 0 && formatDateLocal(c.created_at) === today
-    );
+    if (getNetCoinsForRef(kidId, `min_${today}`) > 0) return true;
+    return state.day_card.some((c) => c.kid_id === kidId && c.date === today && c.status === 'done');
   }
 
   function getWeeklyRewardRequestCount(kidId) {
@@ -740,37 +743,62 @@
     return card;
   }
 
+  function getNetCoinsForRef(kidId, refId) {
+    return state.coin
+      .filter((c) => c.kid_id === kidId && c.ref_id === refId)
+      .reduce((sum, c) => sum + (Number(c.delta) || 0), 0);
+  }
+
+  function appendOffsetCoinRow(homeId, kidId, refId, delta, note) {
+    if (!delta) return null;
+    const hp = getHomePref(homeId);
+    const row = {
+      id: uid('coin'),
+      home_id: homeId,
+      kid_id: kidId,
+      created_at: new Date().toISOString(),
+      kind: 'cancel',
+      delta: Math.trunc(Number(delta)),
+      ref_id: refId || 'parent_reset',
+      note: (note || '부모 초기화 보정').trim(),
+      device: hp.deviceName || '부모 기기'
+    };
+    state.coin.push(row);
+    return row;
+  }
+
   function completeCard(cardId) {
     const card = state.day_card.find((c) => c.id === cardId);
     if (!card || card.status === 'done') return null;
     const nowIso = new Date().toISOString();
     card.status = 'done'; card.flipped = true; card.ended_at = nowIso; card.paused_at = ''; card.updated_at = nowIso;
     const hp = getHomePref(card.home_id);
-    const coinRow = {
-      id: `coin_dc_${card.id}`, home_id: card.home_id, kid_id: card.kid_id,
-      created_at: nowIso, kind: 'block', delta: Number(card.coin_value) || 1,
-      ref_id: card.id, note: card.title, device: hp.deviceName || '우리 집 기기'
-    };
-    if (!state.coin.some((c) => c.id === coinRow.id)) {
+    const netForCard = getNetCoinsForRef(card.kid_id, card.id);
+    if (netForCard <= 0) {
+      const coinRow = {
+        id: uid('coin'), home_id: card.home_id, kid_id: card.kid_id,
+        created_at: nowIso, kind: 'block', delta: Number(card.coin_value) || 1,
+        ref_id: card.id, note: card.title, device: hp.deviceName || '우리 집 기기'
+      };
       state.coin.push(coinRow);
       save([{ table: 'day_card', row: card }, { table: 'coin', row: coinRow }], card.home_id);
-    } else {
-      save([{ table: 'day_card', row: card }], card.home_id);
+      return { card, coin: coinRow };
     }
-    return { card, coin: coinRow };
+    save([{ table: 'day_card', row: card }], card.home_id);
+    return { card, coin: null };
   }
 
   function completeMinimum(kidId) {
     const kid = getKid(kidId);
     if (!kid) return null;
     const today = formatDateLocal(new Date());
-    const minCoinId = `coin_min_${today}_${kidId}`;
-    if (state.coin.some((c) => c.id === minCoinId)) return { already: true };
+    const minRef = `min_${today}`;
+    if (getNetCoinsForRef(kidId, minRef) > 0) return { already: true };
     const hp = getHomePref(kid.home_id);
     const row = {
-      id: minCoinId, home_id: kid.home_id, kid_id: kidId,
+      id: uid('coin'), home_id: kid.home_id, kid_id: kidId,
       created_at: new Date().toISOString(), kind: 'minimum', delta: 1,
-      ref_id: `min_${today}`, note: `최소선 (${kid.min_minutes}분)`, device: hp.deviceName || '우리 집 기기'
+      ref_id: minRef, note: `최소선 (${kid.min_minutes}분)`, device: hp.deviceName || '우리 집 기기'
     };
     state.coin.push(row);
     save([{ table: 'coin', row }], kid.home_id);
@@ -841,16 +869,17 @@
     }
 
     const wasDone = card.status === 'done';
-    if (newStatus === 'ready') {
-      card.status = 'ready';
+    const targetStatus = newStatus === 'ready' ? 'planned' : newStatus;
+    if (targetStatus === 'planned') {
+      card.status = 'planned';
       card.flipped = false;
       card.started_at = '';
       card.ended_at = '';
       card.paused_at = '';
       card.elapsed_sec = 0;
       card.updated_at = nowIso;
-    } else if (newStatus === 'in_progress') {
-      card.status = 'in_progress';
+    } else if (targetStatus === 'running' || targetStatus === 'in_progress') {
+      card.status = 'running';
       card.flipped = true;
       card.ended_at = '';
       card.paused_at = '';
@@ -860,11 +889,15 @@
       return null;
     }
 
+    const changed = [{ table: 'day_card', row: card }];
     if (wasDone && shouldAdjust) {
-      const coinId = `coin_dc_${card.id}`;
-      state.coin = state.coin.filter((c) => c.id !== coinId);
+      const net = getNetCoinsForRef(card.kid_id, card.id);
+      if (net > 0) {
+        const off = appendOffsetCoinRow(card.home_id, card.kid_id, card.id, -net, `미션 되돌리기: ${card.title}`);
+        if (off) changed.push({ table: 'coin', row: off });
+      }
     }
-    save([{ table: 'day_card', row: card }], card.home_id);
+    save(changed, card.home_id);
     return card;
   }
 
@@ -872,11 +905,11 @@
     const kid = getKid(kidId);
     if (!kid) return false;
     const today = formatDateLocal(new Date());
-    const minCoinId = `coin_min_${today}_${kidId}`;
-    const before = state.coin.length;
-    state.coin = state.coin.filter((c) => c.id !== minCoinId);
-    if (state.coin.length !== before) {
-      saveLocalOnly();
+    const minRef = `min_${today}`;
+    const net = getNetCoinsForRef(kidId, minRef);
+    if (net > 0) {
+      const off = appendOffsetCoinRow(kid.home_id, kidId, minRef, -net, `최소선 취소 (${today})`);
+      if (off) save([{ table: 'coin', row: off }], kid.home_id);
       return true;
     }
     return false;
@@ -889,11 +922,10 @@
     const today = formatDateLocal(new Date());
     const nowIso = new Date().toISOString();
     const todayCards = state.day_card.filter((c) => c.kid_id === kidId && c.date === today);
-    const cardIds = new Set(todayCards.map((c) => c.id));
     const changed = [];
 
     todayCards.forEach((card) => {
-      card.status = 'ready';
+      card.status = 'planned';
       card.flipped = false;
       card.started_at = '';
       card.ended_at = '';
@@ -901,16 +933,22 @@
       card.elapsed_sec = 0;
       card.updated_at = nowIso;
       changed.push({ table: 'day_card', row: card });
+      if (resetCoins) {
+        const net = getNetCoinsForRef(kidId, card.id);
+        if (net > 0) {
+          const off = appendOffsetCoinRow(kid.home_id, kidId, card.id, -net, `오늘 초기화: ${card.title}`);
+          if (off) changed.push({ table: 'coin', row: off });
+        }
+      }
     });
 
     if (resetCoins) {
-      const minCoinId = `coin_min_${today}_${kidId}`;
-      state.coin = state.coin.filter((c) => {
-        if (c.kid_id !== kidId) return true;
-        if (c.id === minCoinId) return false;
-        if (c.kind === 'block' && cardIds.has(c.ref_id)) return false;
-        return true;
-      });
+      const minRef = `min_${today}`;
+      const minNet = getNetCoinsForRef(kidId, minRef);
+      if (minNet > 0) {
+        const off = appendOffsetCoinRow(kid.home_id, kidId, minRef, -minNet, `오늘 초기화: 최소선`);
+        if (off) changed.push({ table: 'coin', row: off });
+      }
     }
 
     if (changed.length) save(changed, kid.home_id);
@@ -940,11 +978,29 @@
     if (!kid) return null;
     const resetAvatar = !!(opts && opts.resetAvatar);
     const nowIso = new Date().toISOString();
+    const changed = [];
 
-    state.day_card = state.day_card.filter((c) => c.kid_id !== kidId);
-    state.coin = state.coin.filter((c) => c.kid_id !== kidId);
+    // Sync-safe: revert all non-planned cards to planned with fresh updated_at
+    state.day_card.forEach((card) => {
+      if (card.kid_id === kidId && card.status !== 'planned') {
+        card.status = 'planned';
+        card.flipped = false;
+        card.started_at = '';
+        card.ended_at = '';
+        card.paused_at = '';
+        card.elapsed_sec = 0;
+        card.updated_at = nowIso;
+        changed.push({ table: 'day_card', row: card });
+      }
+    });
 
-    const changedRewards = [];
+    // Sync-safe: offset total coin balance to 0 instead of deleting append-only ledger rows
+    const totalBal = getCoinBalance(kidId);
+    if (totalBal !== 0) {
+      const off = appendOffsetCoinRow(kid.home_id, kidId, `reset_all_${nowIso}`, -totalBal, '전체 진행 초기화');
+      if (off) changed.push({ table: 'coin', row: off });
+    }
+
     state.reward.forEach((r) => {
       if (r.home_id === kid.home_id && r.requested_by === kidId) {
         r.status = 'open';
@@ -952,20 +1008,105 @@
         r.requested_at = '';
         r.approved_at = '';
         r.updated_at = nowIso;
-        changedRewards.push({ table: 'reward', row: r });
+        changed.push({ table: 'reward', row: r });
       }
     });
 
     if (resetAvatar) {
-      try {
-        localStorage.removeItem('today_mission_avatar_studio_v32_' + String(kidId));
-      } catch (_) {}
+      kid.avatar_state = '';
+      kid.updated_at = nowIso;
+      changed.push({ table: 'kid', row: kid });
+      try { localStorage.removeItem('today_mission_avatar_studio_v32_' + String(kidId)); } catch (_) {}
     }
 
-    if (changedRewards.length) save(changedRewards, kid.home_id);
+    if (changed.length) save(changed, kid.home_id);
     else saveLocalOnly();
     ensureTodayCards(kidId);
     return { ok: true };
+  }
+
+  // ---- 크로스 기기 아바타 상태 동기화 ----
+  function parseAvatarState(raw) {
+    if (!raw) return null;
+    if (typeof raw === 'object') return raw;
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  function saveKidAvatarState(kidId, avatarStateJson, incomingUpdatedAt) {
+    const kid = getKid(kidId);
+    if (!kid || !avatarStateJson || avatarStateJson.length > 45000) return false;
+    const cur = parseAvatarState(kid.avatar_state);
+    const curTs = Number(cur && cur.updatedAt) || 0;
+    const incTs = Number(incomingUpdatedAt) || 0;
+    if (incTs <= curTs) return false;
+    kid.avatar_state = avatarStateJson;
+    kid.updated_at = new Date().toISOString();
+    save([{ table: 'kid', row: kid }], kid.home_id);
+    return true;
+  }
+
+  // ---- 연속 달성 스트릭 & 월~일 주간 도장판 ----
+  function isKidDayAchieved(kidId, dateStr) {
+    const doneCard = state.day_card.some((c) => c.kid_id === kidId && c.date === dateStr && c.status === 'done');
+    if (doneCard) return true;
+    return getNetCoinsForRef(kidId, `min_${dateStr}`) > 0;
+  }
+
+  function getKidStreak(kidId) {
+    const cursor = new Date();
+    cursor.setHours(12, 0, 0, 0);
+    const todayStr = formatDateLocal(cursor);
+    if (!isKidDayAchieved(kidId, todayStr)) {
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    let streak = 0;
+    for (let i = 0; i < 365; i++) {
+      const dStr = formatDateLocal(cursor);
+      if (!isKidDayAchieved(kidId, dStr)) break;
+      streak++;
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return streak;
+  }
+
+  function getKidWeekStamps(kidId) {
+    const labels = ['월', '화', '수', '목', '금', '토', '일'];
+    const keys = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+    const now = new Date();
+    const todayStr = formatDateLocal(now);
+    const dow = (now.getDay() + 6) % 7;
+    const monday = new Date(now);
+    monday.setHours(12, 0, 0, 0);
+    monday.setDate(monday.getDate() - dow);
+
+    return keys.map((dayKey, i) => {
+      const d = new Date(monday);
+      d.setDate(monday.getDate() + i);
+      const dateStr = formatDateLocal(d);
+      const doneCount = state.day_card.filter((c) => c.kid_id === kidId && c.date === dateStr && c.status === 'done').length;
+      const achieved = doneCount >= 1 || getNetCoinsForRef(kidId, `min_${dateStr}`) > 0;
+      return { dayKey, label: labels[i], dateStr, isToday: dateStr === todayStr, doneCount, achieved };
+    });
+  }
+
+  // ---- 체험용 예시(현소채 3가정) 원클릭 정리 ----
+  const DEMO_HOME_IDS = ['h_chaehoon', 'h_soye', 'h_hyunwook'];
+  function hasDemoHomes() {
+    return state.home.some((h) => DEMO_HOME_IDS.includes(h.id));
+  }
+  function hasRealHomes() {
+    return state.home.some((h) => !DEMO_HOME_IDS.includes(h.id));
+  }
+  function removeDemoHomes() {
+    const demoSet = new Set(DEMO_HOME_IDS);
+    ['kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
+      if (Array.isArray(state[t])) {
+        state[t] = state[t].filter((r) => !demoSet.has(r.home_id));
+      }
+    });
+    state.home = state.home.filter((h) => !demoSet.has(h.id));
+    saveLocalOnly();
+    return true;
   }
 
   function exportBackupJson(homeId) {
@@ -1014,6 +1155,7 @@
     getActiveDaysInWeek, getKidLevel, getTodayMinimumDone, getWeeklyRewardRequestCount,
     appendParentCoin, updateCard, completeCard, completeMinimum,
     setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
+    parseAvatarState, saveKidAvatarState, getKidStreak, getKidWeekStamps, hasDemoHomes, hasRealHomes, removeDemoHomes,
     requestReward, approveReward, holdReward, resetRewardForNextWeek,
     exportBackupJson, importBackupJson, uid
   };
