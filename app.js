@@ -1089,7 +1089,7 @@
         </div>
         <h2 class="celeb-headline">${esc(headline)}</h2>
         <p class="celeb-mission-sub">${esc(title)} · ${esc(subtitle)}!</p>
-        <div class="celeb-coin-burst tabular">🪙 +${coinGain} 코인 획득!</div>
+        <div class="celeb-coin-burst tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> +${coinGain} 코인 획득!</div>
         <p class="muted tabular" style="margin:8px 0 0;font-weight:700;">이번 주 내 코인 <strong>${myWeekCoins}개</strong></p>
         ${stickerNote}
 
@@ -1284,7 +1284,7 @@
         <div class="reward-card">
           <div>
             <div class="reward-name">${esc(r.name)}</div>
-            <div class="reward-price tabular">🪙 ${r.price}코인</div>
+            <div class="reward-price tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> ${r.price}코인</div>
           </div>
           <div>${actionHtml}</div>
         </div>
@@ -1297,7 +1297,7 @@
           <div style="font-weight:900;font-size:1.15rem;">${esc(home.name)} 토요일 마켓</div>
           <div class="muted tabular">이번 주 신청 ${usedCap} / ${cap}건</div>
         </div>
-        <div class="coin-pop" style="margin:0;">🪙 ${myBalance}</div>
+        <div class="coin-pop" style="margin:0;"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> ${myBalance}</div>
       </div>
       <div class="reward-grid">${cardsHtml || '<div class="panel"><p class="muted" style="margin:0;">아직 등록된 마켓 물건이 없어요.</p></div>'}</div>
     `;
@@ -2012,7 +2012,7 @@
         <div class="mission-edit-item">
           <div>
             <div style="font-weight:800;">${esc(r.name)} <span class="badge">${esc(targetLbl)}</span></div>
-            <div class="muted tabular">🪙 ${r.price}코인 · 상태: ${esc(r.status)}</div>
+            <div class="muted tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> ${r.price}코인 · 상태: ${esc(r.status)}</div>
           </div>
           ${r.status === 'approved' ? `<button type="button" class="btn btn-outline btn-sm" data-reset-r="${esc(r.id)}">다시 열기</button>` : ''}
         </div>

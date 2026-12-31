@@ -70,6 +70,9 @@
     transition: transform 0.12s ease;
   }
   .pill:active { transform: scale(0.95); }
+  .coin-svg {
+    width: 15px; height: 15px; vertical-align: -2.5px; display: inline-block; flex-shrink: 0;
+  }
   .pill-coin {
     background: rgba(251, 191, 36, 0.14);
     border-color: rgba(251, 191, 36, 0.38);
@@ -357,7 +360,7 @@
       </div>
     </div>
     <div class="top-actions">
-      <div class="pill pill-coin">🪙 <span id="coinVal">35</span></div>
+      <div class="pill pill-coin"><svg class="coin-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> <span id="coinVal">35</span></div>
       <button class="pill" id="btnPhoto" type="button">📸 저장</button>
       <button class="pill pill-icon" id="btnSound" type="button" aria-label="효과음">🔊</button>
     </div>
@@ -451,7 +454,7 @@
           <strong>🎁 미스터리 꾸미기 뽑기</strong>
           <p>미보유 모자·가구·오라·펫 중 1개 즉시 획득</p>
         </div>
-        <button class="gacha-btn" id="btnGacha" type="button">뽑기 · 10🪙</button>
+        <button class="gacha-btn" id="btnGacha" type="button">뽑기 · 10 <svg class="coin-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg></button>
       </div>
     </div>
   </section>
@@ -508,7 +511,7 @@
     { id: 'halo', name: '별빛 홀로 헤일로', ico: '😇', price: 10 },
     { id: 'catears', name: '네온 홀로 캣이어', ico: '🐱', price: 12 },
     { id: 'ribbon', name: '스타라이트 헤어핀', ico: '🎀', price: 10 },
-    { id: 'wings_hair', name: '엔젤 미니 날개핀', ico: '🪽', price: 12 },
+    { id: 'wings_hair', name: '엔젤 미니 날개핀', ico: '🕊️', price: 12 },
     { id: 'devil_horns', name: '네온 데빌 혼', ico: '😈', price: 14 },
     { id: 'star_orbit', name: '코스믹 별자리 링', ico: '🌟', price: 16 },
     { id: 'cyber_visor', name: '홀로 사이버 고글', ico: '🥽', price: 14 }
@@ -811,7 +814,7 @@
         <button class="room-card ${state.roomId === r.id ? 'active' : ''}" data-room="${r.id}" type="button">
           <div class="room-thumb">
             <img src="${ASSETS.bgs[r.id]}" alt="${r.name}" />
-            <span class="room-badge ${owned ? 'owned' : ''}">${owned ? (state.roomId === r.id ? '장착 중' : '보유') : `🔒 ${r.price}🪙`}</span>
+            <span class="room-badge ${owned ? 'owned' : ''}">${owned ? (state.roomId === r.id ? '장착 중' : '보유') : `🔒 ${r.price} <svg class="coin-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg>`}</span>
           </div>
           <div class="room-info"><strong>${r.name}</strong><span>${r.sub}</span></div>
         </button>`;
@@ -1958,7 +1961,7 @@
       const bond = getBondInfo();
       ec.fillText(`⚡ 오늘의 미션 · ${currentChar().name}  |  💗 Lv.${bond.lv} ${bond.title}`, 24, 757);
       ec.fillStyle = '#fde68a'; ec.textAlign = 'right';
-      ec.fillText(`🪙 ${state.coins} COIN`, 936, 757);
+      ec.fillText(`★ ${state.coins} COIN`, 936, 757);
       const a = document.createElement('a');
       a.href = exp.toDataURL('image/png');
       a.download = `오늘의미션_${currentChar().name}_스튜디오.png`;
