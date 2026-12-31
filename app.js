@@ -356,10 +356,10 @@
     const right = document.getElementById('topbar-right');
     const nav = document.getElementById('kid-nav');
 
-    const isKidScreen = ['k1', 'k2', 'k4', 'k5'].includes(currentRoute);
+    const isKidScreen = ['k1', 'k2', 'k4', 'k5', 'k6'].includes(currentRoute);
     const isParentScreen = ['p1', 'p2', 'p3', 'p4', 's1'].includes(currentRoute);
 
-    nav.classList.toggle('show', ['k1', 'k4', 'k5'].includes(currentRoute));
+    nav.classList.toggle('show', ['k1', 'k4', 'k5', 'k6'].includes(currentRoute));
     document.querySelectorAll('.nav-tab').forEach((tab) => {
       tab.classList.toggle('active', tab.dataset.nav === currentRoute);
     });
@@ -1194,6 +1194,53 @@
   }
 
   // ---- K5: 마켓 ----
+  
+  function postKidToAvatarFrame() {
+    const frame = document.getElementById('avatar-studio-frame');
+    if (!frame || !frame.contentWindow || !activeKidId) return;
+    const kid = S.getKid(activeKidId);
+    if (!kid) return;
+    try {
+      frame.contentWindow.postMessage({
+        type: 'TM_SYNC_KID',
+        kidId: kid.id,
+        homeId: kid.home_id,
+        kidName: kid.name,
+        coins: S.getCoinBalance(kid.id)
+      }, '*');
+    } catch (_) {}
+  }
+
+  function renderK6() {
+    const kid = S.getKid(activeKidId);
+    if (!kid) { go('k0'); return; }
+    applyKidTheme(kid);
+    const el = document.getElementById('screen-k6');
+    let frame = document.getElementById('avatar-studio-frame');
+    if (!frame) {
+      el.innerHTML = '<iframe id="avatar-studio-frame" class="avatar-embed-frame" src="./avatar.html?embed=1" title="2D 아바타 비밀기지"></iframe>';
+      frame = document.getElementById('avatar-studio-frame');
+      frame.addEventListener('load', () => postKidToAvatarFrame());
+    }
+    postKidToAvatarFrame();
+  }
+
+  window.addEventListener('message', (ev) => {
+    const d = ev.data;
+    if (!d || typeof d !== 'object') return;
+    if (d.type === 'TM_READY') {
+      postKidToAvatarFrame();
+    } else if (d.type === 'TM_COIN_DELTA' && activeKidId) {
+      const kid = S.getKid(activeKidId);
+      if (!kid) return;
+      const delta = Number(d.delta || 0);
+      if (!delta) return;
+      S.appendParentCoin(kid.home_id, kid.id, delta < 0 ? 'cancel' : 'bonus', delta, d.note || '아바타 비밀기지');
+      renderTopbar();
+      postKidToAvatarFrame();
+    }
+  });
+
   function renderK5() {
     const kid = S.getKid(activeKidId);
     if (!kid) return navigate('k0');
@@ -2297,6 +2344,7 @@
       case 'k2': renderK2(); break;
       case 'k4': renderK4(); break;
       case 'k5': renderK5(); break;
+      case 'k6': renderK6(); break;
       case 'p1': renderP1(); break;
       case 'p2': renderP2(); break;
       case 'p3': renderP3(); break;

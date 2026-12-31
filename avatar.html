@@ -578,7 +578,14 @@
     { lv: 5, xp: 140, title: '전설의 콤비' }
   ];
 
-  const STORAGE_KEY = 'today_mission_avatar_studio_v32';
+  const IS_EMBED = new URLSearchParams(location.search).get('embed') === '1' || window.parent !== window;
+  let ACTIVE_KID_ID = null;
+  let STORAGE_KEY = 'today_mission_avatar_studio_v32';
+  function notifyCoinDelta(delta, note) {
+    if (IS_EMBED && delta !== 0) {
+      try { window.parent.postMessage({ type: 'TM_COIN_DELTA', delta, note }, '*'); } catch (_) {}
+    }
+  }
   const defaultState = {
     coins: 35,
     bondXp: 4,
@@ -601,9 +608,9 @@
     allDexClaimed: false
   };
 
-  let state = (() => {
+  function loadStateForKey(key) {
     try {
-      const s = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+      const s = JSON.parse(localStorage.getItem(key) || 'null');
       if (s && typeof s === 'object') {
         return {
           ...defaultState, ...s,
@@ -619,7 +626,8 @@
       }
     } catch (_) {}
     return { ...defaultState };
-  })();
+  }
+  let state = loadStateForKey(STORAGE_KEY);
 
   function saveState() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
@@ -703,6 +711,7 @@
     if (state.discovered[key]) return;
     state.discovered[key] = true;
     state.coins += 3;
+    notifyCoinDelta(3, '아바타 리액션 도감 발견');
     const done = Object.values(state.discovered).filter(Boolean).length;
     const label = (DEX_ITEMS.find(d => d.id === key) || {}).label || key;
     showToast(`✨ 리액션 도감 발견! [${label}] +3 코인 (${done}/5)`);
@@ -710,6 +719,7 @@
     if (done === 5 && !state.allDexClaimed) {
       state.allDexClaimed = true;
       state.coins += 10;
+      notifyCoinDelta(10, '아바타 리액션 도감 완성');
       setTimeout(() => showToast('🏆 리액션 도감 5종 올클리어! 보너스 +10 코인!'), 1200);
     }
   }
@@ -975,7 +985,28 @@
     discoverReaction(zone);
     registerCombo(zone);
     saveState();
-    renderUI();
+    if (IS_EMBED) {
+    $('btnCelebrate').textContent = '🎉 합동 점프 피버! (오늘 탭에서 미션 코인 적립)';
+    window.addEventListener('message', (ev) => {
+      const d = ev.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.type === 'TM_SYNC_KID') {
+        const nextKey = 'today_mission_avatar_studio_v32_' + String(d.kidId || 'default');
+        if (nextKey !== STORAGE_KEY) {
+          STORAGE_KEY = nextKey;
+          ACTIVE_KID_ID = d.kidId;
+          state = loadStateForKey(STORAGE_KEY);
+        }
+        if (typeof d.coins === 'number') state.coins = d.coins;
+        saveState();
+        renderUI();
+        if (d.kidName) showSpeech(`${d.kidName}의 비밀기지! 부위를 터치해봐 ✨`, 2400);
+      }
+    });
+    try { window.parent.postMessage({ type: 'TM_READY' }, '*'); } catch (_) {}
+  }
+
+  renderUI();
   }
 
   // ==================== ROOM PROPS (4 SLOTS) ====================
@@ -1780,7 +1811,7 @@
 
   // Mission Complete Joint Celebration (Character + Pet Jump in Sync!)
   $('btnCelebrate').addEventListener('click', () => {
-    state.coins += 5;
+    if (!IS_EMBED) state.coins += 5;
     rig.vy = -720; rig.spinVel = (Math.PI * 2) / 0.54;
     rig.blush.target = 0.85; rig.blushHoldUntil = performance.now() + 1800;
     if (state.petId !== 'none') {
@@ -1791,7 +1822,7 @@
     spawnBurst(W * 0.5, H * 0.45, 34, 'star');
     playNotes([523.25, 659.25, 783.99, 1046.5], 0.2, 'triangle', 0.12);
     showFever('🎉 미션 성공! 환상의 콤비 점프!');
-    showSpeech('미션 클리어!! +5 코인 & 친밀도 UP!');
+    showSpeech(IS_EMBED ? '합동 점프 피버!! 오늘 미션으로 코인을 모아봐!' : '미션 클리어!! +5 코인 & 친밀도 UP!');
   });
 
   // Tabs
@@ -1839,6 +1870,7 @@
         return;
       }
       state.coins -= item.price;
+      notifyCoinDelta(-item.price, `아바타 꾸미기 구매: ${item.name}`);
       state[ownedKey].push(id);
       showToast(`✨ '${item.name}' 획득 완료!`);
       playNotes([523.25, 659.25, 783.99, 1046.5], 0.14, 'triangle', 0.1);
@@ -1896,6 +1928,7 @@
     if (!pool.length) { showToast('🏆 모든 꾸미기 아이템과 펫을 이미 다 모았어요!'); return; }
     if (state.coins < 10) { showToast('뽑기에는 10 코인이 필요해요! 미션 성공 버튼을 눌러보세요'); return; }
     state.coins -= 10;
+    notifyCoinDelta(-10, '아바타 미스터리 뽑기');
     const pick = pool[Math.floor(Math.random() * pool.length)];
     state[pick.k].push(pick.item.id);
     pick.set();

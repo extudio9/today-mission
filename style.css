@@ -786,7 +786,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   max-width: 680px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 8px;
 }
 
@@ -1630,4 +1630,20 @@ details.sibling-fold[open] summary::after {
   .parent-tabs::-webkit-scrollbar {
     display: none;
   }
+}
+
+
+/* ===== K6: 2D 아바타 & 비밀기지 스튜디오 임베드 ===== */
+#screen-k6 {
+  padding-bottom: 12px;
+}
+.avatar-embed-frame {
+  width: 100%;
+  height: calc(100dvh - 156px);
+  min-height: 620px;
+  border: 0;
+  border-radius: 22px;
+  background: #0b0f1a;
+  display: block;
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
 }
