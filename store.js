@@ -829,6 +829,145 @@
     return reward;
   }
 
+
+  function setCardStatusByParent(cardId, newStatus, adjustCoin) {
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card) return null;
+    const shouldAdjust = adjustCoin !== false;
+    const nowIso = new Date().toISOString();
+
+    if (newStatus === 'done') {
+      return completeCard(cardId);
+    }
+
+    const wasDone = card.status === 'done';
+    if (newStatus === 'ready') {
+      card.status = 'ready';
+      card.flipped = false;
+      card.started_at = '';
+      card.ended_at = '';
+      card.paused_at = '';
+      card.elapsed_sec = 0;
+      card.updated_at = nowIso;
+    } else if (newStatus === 'in_progress') {
+      card.status = 'in_progress';
+      card.flipped = true;
+      card.ended_at = '';
+      card.paused_at = '';
+      if (!card.started_at) card.started_at = nowIso;
+      card.updated_at = nowIso;
+    } else {
+      return null;
+    }
+
+    if (wasDone && shouldAdjust) {
+      const coinId = `coin_dc_${card.id}`;
+      state.coin = state.coin.filter((c) => c.id !== coinId);
+    }
+    save([{ table: 'day_card', row: card }], card.home_id);
+    return card;
+  }
+
+  function cancelTodayMinimum(kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return false;
+    const today = formatDateLocal(new Date());
+    const minCoinId = `coin_min_${today}_${kidId}`;
+    const before = state.coin.length;
+    state.coin = state.coin.filter((c) => c.id !== minCoinId);
+    if (state.coin.length !== before) {
+      saveLocalOnly();
+      return true;
+    }
+    return false;
+  }
+
+  function resetKidTodayProgress(kidId, opts) {
+    const kid = getKid(kidId);
+    if (!kid) return null;
+    const resetCoins = !opts || opts.resetCoins !== false;
+    const today = formatDateLocal(new Date());
+    const nowIso = new Date().toISOString();
+    const todayCards = state.day_card.filter((c) => c.kid_id === kidId && c.date === today);
+    const cardIds = new Set(todayCards.map((c) => c.id));
+    const changed = [];
+
+    todayCards.forEach((card) => {
+      card.status = 'ready';
+      card.flipped = false;
+      card.started_at = '';
+      card.ended_at = '';
+      card.paused_at = '';
+      card.elapsed_sec = 0;
+      card.updated_at = nowIso;
+      changed.push({ table: 'day_card', row: card });
+    });
+
+    if (resetCoins) {
+      const minCoinId = `coin_min_${today}_${kidId}`;
+      state.coin = state.coin.filter((c) => {
+        if (c.kid_id !== kidId) return true;
+        if (c.id === minCoinId) return false;
+        if (c.kind === 'block' && cardIds.has(c.ref_id)) return false;
+        return true;
+      });
+    }
+
+    if (changed.length) save(changed, kid.home_id);
+    else saveLocalOnly();
+    return { resetCards: todayCards.length };
+  }
+
+  function setKidCoinBalance(kidId, targetBalance, note) {
+    const kid = getKid(kidId);
+    if (!kid) return null;
+    const target = Math.max(0, Math.round(Number(targetBalance) || 0));
+    const current = getCoinBalance(kidId);
+    const diff = target - current;
+    if (diff === 0) return { changed: false, balance: current };
+    const row = appendParentCoin(
+      kid.home_id,
+      kidId,
+      diff > 0 ? 'bonus' : 'cancel',
+      diff,
+      (note || `부모 코인 직접 수정 (${current}→${target})`).trim()
+    );
+    return { changed: true, balance: target, row };
+  }
+
+  function resetKidAllProgress(kidId, opts) {
+    const kid = getKid(kidId);
+    if (!kid) return null;
+    const resetAvatar = !!(opts && opts.resetAvatar);
+    const nowIso = new Date().toISOString();
+
+    state.day_card = state.day_card.filter((c) => c.kid_id !== kidId);
+    state.coin = state.coin.filter((c) => c.kid_id !== kidId);
+
+    const changedRewards = [];
+    state.reward.forEach((r) => {
+      if (r.home_id === kid.home_id && r.requested_by === kidId) {
+        r.status = 'open';
+        r.requested_by = '';
+        r.requested_at = '';
+        r.approved_at = '';
+        r.updated_at = nowIso;
+        changedRewards.push({ table: 'reward', row: r });
+      }
+    });
+
+    if (resetAvatar) {
+      try {
+        localStorage.removeItem('today_mission_avatar_studio_v32_' + String(kidId));
+      } catch (_) {}
+    }
+
+    if (changedRewards.length) save(changedRewards, kid.home_id);
+    else saveLocalOnly();
+    ensureTodayCards(kidId);
+    return { ok: true };
+  }
+
   function exportBackupJson(homeId) {
     const st = getState();
     const scoped = {
@@ -874,6 +1013,7 @@
     getCoinBalance, getTodayCoins, getWeekCoins, getHomeWeekTotal,
     getActiveDaysInWeek, getKidLevel, getTodayMinimumDone, getWeeklyRewardRequestCount,
     appendParentCoin, updateCard, completeCard, completeMinimum,
+    setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
     requestReward, approveReward, holdReward, resetRewardForNextWeek,
     exportBackupJson, importBackupJson, uid
   };

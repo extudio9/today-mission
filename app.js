@@ -1448,6 +1448,8 @@
   }
 
   // ---- P1: 우리 집 대시보드 (+ 부모 코인 보정 & 최근 코인 기록 10건) ----
+  let p1SelectedKidId = null;
+
   function renderP1() {
     const home = requireParentHome();
     if (!home) return;
@@ -1537,6 +1539,9 @@
       ${kids.length > 1 ? detailBlock : ''}
 
       <div class="spacer"></div>
+      <div class="panel" id="p1-progress-panel"></div>
+
+      <div class="spacer"></div>
       <div class="parent-grid parent-grid-2">
         <div class="panel">
           <h3 style="margin:0 0 8px;font-size:1.05rem;">부모 코인 보정 (기록 유지)</h3>
@@ -1584,6 +1589,169 @@
       showToast('-1 취소 행을 추가했어요');
       renderP1();
     });
+
+    // ---- 자녀 진행상황 수정 · 초기화 패널 ----
+    const progHost = document.getElementById('p1-progress-panel');
+    if (progHost && kids.length > 0) {
+      if (!p1SelectedKidId || !kids.some((k) => k.id === p1SelectedKidId)) {
+        p1SelectedKidId = kids[0].id;
+      }
+      const targetKid = kids.find((k) => k.id === p1SelectedKidId) || kids[0];
+      const todayCards = S.ensureTodayCards(targetKid.id);
+      const minDone = S.getTodayMinimumDone(targetKid.id);
+      const curBal = S.getCoinBalance(targetKid.id);
+      const statusMeta = {
+        ready: { label: '대기', cls: '' },
+        in_progress: { label: '진행 중', cls: 'warn' },
+        done: { label: '완료', cls: 'ok' }
+      };
+
+      const cardsHtml = todayCards.length === 0
+        ? `<p class="muted" style="margin:8px 0;">오늘 배정된 미션 카드가 없어요.</p>`
+        : todayCards.map((c) => {
+            const st = statusMeta[c.status] || statusMeta.ready;
+            const mins = Math.floor((Number(c.elapsed_sec) || 0) / 60);
+            const actionBtns = c.status === 'done'
+              ? `<button type="button" class="btn btn-sm btn-outline" data-card-reset="${esc(c.id)}">되돌리기</button>`
+              : c.status === 'in_progress'
+                ? `<button type="button" class="btn btn-sm btn-ok" data-card-done="${esc(c.id)}">완료 처리</button>
+                   <button type="button" class="btn btn-sm btn-outline" data-card-reset="${esc(c.id)}">초기화</button>`
+                : `<button type="button" class="btn btn-sm btn-ok" data-card-done="${esc(c.id)}">완료 처리</button>`;
+            return `
+              <div class="mission-edit-item" style="gap:10px;flex-wrap:wrap;">
+                <div style="flex:1;min-width:140px;">
+                  <div style="font-weight:700;font-size:0.92rem;">${esc(c.title)}</div>
+                  <div class="muted" style="font-size:0.8rem;">목표 ${esc(c.minutes)}분 · 코인 +${esc(c.coin_value || 1)}${mins > 0 ? ` · 누적 ${mins}분` : ''}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span class="badge ${st.cls}">${st.label}</span>
+                  ${actionBtns}
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      progHost.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;font-size:1.05rem;">자녀 진행상황 수정 · 초기화</h3>
+            <p class="muted" style="margin:4px 0 0;font-size:0.84rem;">오늘 미션 완료/되돌리기, 보유 코인 직접 수정, 진행 초기화를 할 수 있어요</p>
+          </div>
+          ${kids.length > 1 ? `
+            <select class="select" id="p1-prog-kid" style="width:auto;min-width:130px;">
+              ${kids.map((k) => `<option value="${esc(k.id)}" ${k.id === targetKid.id ? 'selected' : ''}>${esc(k.avatar)} ${esc(k.name)}</option>`).join('')}
+            </select>
+          ` : `<span class="badge">${esc(targetKid.avatar)} ${esc(targetKid.name)}</span>`}
+        </div>
+
+        <div style="margin-bottom:12px;">
+          <div style="font-weight:700;font-size:0.88rem;margin-bottom:6px;">오늘의 미션 카드 (${todayCards.filter((c) => c.status === 'done').length}/${todayCards.length} 완료)</div>
+          ${cardsHtml}
+          <div class="mission-edit-item" style="margin-top:6px;">
+            <div>
+              <div style="font-weight:700;font-size:0.9rem;">최소선 (${esc(targetKid.min_minutes || 10)}분)</div>
+              <div class="muted" style="font-size:0.8rem;">오늘 최소선 달성 여부</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="badge ${minDone ? 'ok' : ''}">${minDone ? '완료' : '미완료'}</span>
+              ${minDone
+                ? `<button type="button" class="btn btn-sm btn-outline" id="btn-p1-cancel-min">취소</button>`
+                : `<button type="button" class="btn btn-sm btn-ok" id="btn-p1-done-min">완료 처리</button>`}
+            </div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+        <div class="row-inline" style="align-items:flex-end;margin-bottom:12px;">
+          <div class="field" style="margin-bottom:0;">
+            <label>보유 코인 직접 설정 (현재 ${curBal}코인)</label>
+            <input type="number" min="0" class="input" id="p1-set-coin-val" value="${curBal}" />
+          </div>
+          <button type="button" class="btn btn-dark" id="btn-p1-set-coin" style="white-space:nowrap;">코인 적용</button>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="btn btn-warn btn-sm" id="btn-p1-reset-today">오늘 진행 초기화</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-p1-reset-all" style="color:#DC2626;border-color:#FCA5A5;">전체 진행 초기화</button>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:0.8rem;color:var(--muted);cursor:pointer;margin-left:auto;">
+            <input type="checkbox" id="chk-p1-reset-avatar" />
+            <span>전체 초기화 시 아바타 꾸미기도 초기화</span>
+          </label>
+        </div>
+      `;
+
+      const selKid = document.getElementById('p1-prog-kid');
+      if (selKid) {
+        selKid.addEventListener('change', () => {
+          p1SelectedKidId = selKid.value;
+          renderP1();
+        });
+      }
+
+      progHost.querySelectorAll('[data-card-done]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          S.setCardStatusByParent(btn.getAttribute('data-card-done'), 'done', true);
+          showToast('미션을 완료로 변경했어요');
+          renderP1();
+        });
+      });
+
+      progHost.querySelectorAll('[data-card-reset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          S.setCardStatusByParent(btn.getAttribute('data-card-reset'), 'ready', true);
+          showToast('미션을 대기 상태로 되돌렸어요');
+          renderP1();
+        });
+      });
+
+      const btnCancelMin = document.getElementById('btn-p1-cancel-min');
+      if (btnCancelMin) {
+        btnCancelMin.addEventListener('click', () => {
+          S.cancelTodayMinimum(targetKid.id);
+          showToast('오늘 최소선 완료를 취소했어요');
+          renderP1();
+        });
+      }
+
+      const btnDoneMin = document.getElementById('btn-p1-done-min');
+      if (btnDoneMin) {
+        btnDoneMin.addEventListener('click', () => {
+          S.completeMinimum(targetKid.id);
+          showToast('오늘 최소선을 완료 처리했어요');
+          renderP1();
+        });
+      }
+
+      document.getElementById('btn-p1-set-coin').addEventListener('click', () => {
+        const val = Number(document.getElementById('p1-set-coin-val').value);
+        if (!Number.isFinite(val) || val < 0) {
+          showToast('0 이상의 숫자를 입력해 주세요');
+          return;
+        }
+        const res = S.setKidCoinBalance(targetKid.id, val);
+        if (res && res.changed) showToast(`${targetKid.name} 코인을 ${res.balance}개로 맞췄어요`);
+        else showToast('현재 코인과 같아요');
+        renderP1();
+      });
+
+      document.getElementById('btn-p1-reset-today').addEventListener('click', () => {
+        if (!confirm(`${targetKid.name}의 오늘 미션 진행과 오늘 적립 코인을 모두 초기화할까요?`)) return;
+        S.resetKidTodayProgress(targetKid.id, { resetCoins: true });
+        showToast(`${targetKid.name}의 오늘 진행상황을 초기화했어요`);
+        renderP1();
+      });
+
+      document.getElementById('btn-p1-reset-all').addEventListener('click', () => {
+        const resetAvatar = !!document.getElementById('chk-p1-reset-avatar').checked;
+        const msg = `${targetKid.name}의 모든 미션 기록·코인 기록·마켓 신청을 초기화할까요?`
+          + (resetAvatar ? '\n(아바타 꾸미기 기록도 함께 초기화됩니다)' : '')
+          + '\n\n※ 자녀 프로필과 미션 목록 설정은 그대로 유지됩니다.';
+        if (!confirm(msg)) return;
+        S.resetKidAllProgress(targetKid.id, { resetAvatar });
+        showToast(`${targetKid.name}의 전체 진행상황을 초기화했어요`);
+        renderP1();
+      });
+    }
   }
 
   // ---- 요일 체크박스 UI 헬퍼 ----
