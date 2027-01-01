@@ -277,6 +277,8 @@
       hasParentPin: false,
       pinSetupAllowed: false,
       fromPairCode: false,
+      deviceRole: 'parent',
+      hiddenKidIds: [],
       deviceName: '우리 집 기기',
       lastSyncAt: '',
       lastSyncError: '',
@@ -408,6 +410,7 @@
       }
     }
     localPref = createDefaultLocalPref();
+    let childAuthMigrated = false;
     if (rawPref) {
       localPref.lockedHomeId = rawPref.lockedHomeId || '';
       localPref.lastKidId = rawPref.lastKidId || '';
@@ -421,12 +424,23 @@
             mergedHp.parentPin = '';
           }
           if (mergedHp.parentPinHash) mergedHp.hasParentPin = true;
+          // Explicit child roles cannot retain guardian verifier/recovery data.
+          // Legacy paired devices with a verifier have no trustworthy parent/child distinction.
+          if (mergedHp.deviceRole === 'child' || (mergedHp.fromPairCode && !mergedHp.parentPinHash && !mergedHp.parentPin)) {
+            if (mergedHp.deviceRole !== 'child' || mergedHp.parentPin || mergedHp.parentPinHash || mergedHp.recoveryCodeHash ||
+                !mergedHp.fromPairCode || mergedHp.pinSetupAllowed || !mergedHp.hasParentPin) {
+              childAuthMigrated = true;
+            }
+            Object.assign(mergedHp, { parentPin: '', parentPinHash: '', recoveryCodeHash: '',
+              hasParentPin: true, pinSetupAllowed: false, fromPairCode: true, deviceRole: 'child' });
+          }
           localPref.homes[hid] = mergedHp;
         });
       }
     }
 
     if (!storageHealth.loadCorrupted && !storageHealth.loadReadFailed) {
+      if (childAuthMigrated) saveAuthPref();
       state.home.forEach((h) => ensureCurrentWeek(h.id));
       saveLocalOnly();
       healNegativeCoinBalances();
@@ -582,12 +596,32 @@
   }
   function hasParentPin(homeId) {
     const hp = getHomePref(homeId);
-    return Boolean(hp && (hp.parentPinHash || hp.parentPin));
+    if (!hp || isChildPairedDevice(homeId)) return false;
+    return Boolean(hp.parentPinHash || hp.parentPin);
+  }
+  function isChildPairedDevice(homeId) {
+    const hp = getHomePref(homeId);
+    if (!hp) return false;
+    if (hp.deviceRole === 'child') return true;
+    return Boolean(hp.fromPairCode && !hp.parentPinHash && !hp.parentPin);
+  }
+  function getHiddenKidIds(homeId) {
+    const hp = getHomePref(homeId);
+    return Array.isArray(hp && hp.hiddenKidIds) ? hp.hiddenKidIds.slice() : [];
+  }
+  function restoreHiddenKids(homeId) {
+    if (isStorageWriteLocked()) return false;
+    const hp = getHomePref(homeId);
+    if (!hp) return false;
+    const previous = hp.hiddenKidIds;
+    hp.hiddenKidIds = [];
+    if (!saveAuthPref()) { hp.hiddenKidIds = previous; return false; }
+    return true;
   }
   function canSetupParentPin(homeId) {
     if (isStorageWriteLocked()) return false;
     const hp = getHomePref(homeId);
-    if (!hp || hasParentPin(homeId)) return false;
+    if (!hp || isChildPairedDevice(homeId) || hasParentPin(homeId)) return false;
     // Paired or synced child devices must NEVER allow setting an arbitrary PIN
     if (hp.fromPairCode || hp.hasParentPin || (hp.scriptUrl && hp.scriptUrl.trim())) return false;
     return Boolean(hp.pinSetupAllowed);
@@ -597,6 +631,7 @@
     const clean = String(pin || '').trim();
     if (!/^\d{4}$/.test(clean)) return false;
     const hp = getHomePref(homeId);
+    if (!hp || isChildPairedDevice(homeId)) return false;
     const prev = {
       parentPinHash: hp.parentPinHash,
       parentPin: hp.parentPin,
@@ -622,7 +657,7 @@
     const clean = String(enteredPin || '').trim();
     if (!clean) return false;
     const hp = getHomePref(homeId);
-    if (!hp) return false;
+    if (!hp || isChildPairedDevice(homeId)) return false;
     if (hp.parentPinHash) {
       return hp.parentPinHash === hashSecret(homeId, clean);
     }
@@ -641,7 +676,7 @@
   function setRecoveryCode(homeId, code) {
     if (isStorageWriteLocked()) return false;
     const hp = getHomePref(homeId);
-    if (!hp || hp.fromPairCode) return false;
+    if (!hp || hp.fromPairCode || isChildPairedDevice(homeId)) return false;
     const prevHash = hp.recoveryCodeHash;
     const clean = String(code || '').trim();
     hp.recoveryCodeHash = clean ? hashSecret(homeId, clean) : '';
@@ -657,7 +692,7 @@
     const hp = getHomePref(homeId);
     if (!hp) return { type: 'none', reason: 'missing_home' };
     // Child/paired devices MUST NEVER recover or reset parent PIN using sync/pairing secrets
-    if (hp.fromPairCode) return { type: 'none', reason: 'paired_device' };
+    if (hp.fromPairCode || isChildPairedDevice(homeId)) return { type: 'none', reason: 'paired_device' };
     // Guardian recovery is strictly separated from familyCode (sync secret)
     if (hp.recoveryCodeHash) return { type: 'recovery_code' };
     return { type: 'none', reason: 'no_recovery_code' };
@@ -667,7 +702,7 @@
     const clean = String(input || '').trim();
     if (!clean) return false;
     const hp = getHomePref(homeId);
-    if (!hp || hp.fromPairCode) return false;
+    if (!hp || hp.fromPairCode || isChildPairedDevice(homeId)) return false;
     if (hp.recoveryCodeHash) return hp.recoveryCodeHash === hashSecret(homeId, clean);
     return false;
   }
@@ -677,7 +712,7 @@
     const home = getHome(homeId);
     if (!home) return false;
     const hp = getHomePref(homeId);
-    if (!hp || hasParentPin(homeId)) return false;
+    if (!hp || isChildPairedDevice(homeId) || hasParentPin(homeId)) return false;
     // Paired or synced devices are NEVER eligible for legacy local migration
     if (hp.fromPairCode || hp.hasParentPin) return false;
     if (hp.scriptUrl && hp.scriptUrl.trim()) return false;
@@ -780,6 +815,10 @@
   function getHome(homeId) { return getState().home.find((h) => h.id === homeId) || null; }
   function getKid(kidId) { return getState().kid.find((k) => k.id === kidId) || null; }
   function getHomeKids(homeId) { return getState().kid.filter((k) => k.home_id === homeId); }
+  function getVisibleHomeKids(homeId) {
+    const hidden = new Set(getHiddenKidIds(homeId));
+    return getHomeKids(homeId).filter((kid) => !hidden.has(kid.id));
+  }
 
   function save(changedRecords, homeId) {
     if (isStorageWriteLocked()) {
@@ -909,7 +948,19 @@
   }
 
   function deleteKidFromHome(homeId, kidId) {
-    if (getHomeKids(homeId).length <= 1) return { ok: false, reason: '가정에는 최소 1명의 자녀가 있어야 해요.' };
+    if (isStorageWriteLocked()) return { ok: false, reason: '저장소 보호 중입니다.' };
+    const visible = getVisibleHomeKids(homeId);
+    if (!visible.some((k) => k.id === kidId) || visible.length <= 1) return { ok: false, reason: '가정에는 최소 1명의 표시된 자녀가 있어야 해요.' };
+    if (canSync(homeId)) {
+      // Visibility is local only: preserve every record and pending sync item.
+      const hp = getHomePref(homeId);
+      const previous = hp.hiddenKidIds;
+      const previousLast = localPref.lastKidId;
+      hp.hiddenKidIds = [...new Set([...getHiddenKidIds(homeId), kidId])];
+      if (localPref.lastKidId === kidId) localPref.lastKidId = '';
+      if (!saveAuthPref()) { hp.hiddenKidIds = previous; localPref.lastKidId = previousLast; return { ok: false, reason: '숨김 설정을 저장하지 못했어요.' }; }
+      return { ok: true, hidden: true };
+    }
     state.kid = state.kid.filter((k) => !(k.home_id === homeId && k.id === kidId));
     state.mission = state.mission.filter((m) => !(m.home_id === homeId && m.kid_id === kidId));
     state.day_card = state.day_card.filter((c) => !(c.home_id === homeId && c.kid_id === kidId));
@@ -922,6 +973,8 @@
   }
 
   function deleteHome(homeId) {
+    if (isStorageWriteLocked()) return { ok: false, reason: '저장소 보호 중입니다.' };
+    if (canSync(homeId) && queue.some((q) => q.home_id === homeId)) return { ok: false, reason: '아직 동기화되지 않은 기록이 있어요. 먼저 동기화해 주세요.' };
     state.home = state.home.filter((h) => h.id !== homeId);
     ['kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
       state[t] = state[t].filter((r) => r.home_id !== homeId);
@@ -939,7 +992,8 @@
     if (!home) throw new Error('가정을 찾을 수 없습니다.');
     const hp = getHomePref(homeId);
     const payload = {
-      v: 2,
+      v: 3,
+      role: 'child',
       home,
       kids: getHomeKids(homeId),
       missions: state.mission.filter((m) => m.home_id === homeId),
@@ -949,8 +1003,8 @@
       pref: {
         familyCode: hp.familyCode || '',
         scriptUrl: hp.scriptUrl || '',
-        parentPinHash: hp.parentPinHash || (hp.parentPin ? hashSecret(homeId, hp.parentPin) : ''),
         hasParentPin: Boolean(hp.parentPinHash || hp.parentPin || hp.hasParentPin),
+        deviceRole: 'child',
         showCampfire: hp.showCampfire !== false
       }
     };
@@ -968,9 +1022,47 @@
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const payload = JSON.parse(new TextDecoder().decode(bytes));
-    if (!payload || !payload.home || !payload.home.id) throw new Error('연결 코드 데이터가 손상되었습니다.');
+    if (!payload || !payload.home || typeof payload.home.id !== 'string' || !payload.home.id.trim()) throw new Error('연결 코드 데이터가 손상되었습니다.');
+    if (payload.v !== 2 && payload.v !== 3) throw new Error('지원하지 않는 연결 코드 버전입니다.');
+    const pairPref = payload.pref;
+    if (!pairPref || typeof pairPref !== 'object' || Array.isArray(pairPref) ||
+        typeof pairPref.familyCode !== 'string' || typeof pairPref.scriptUrl !== 'string') {
+      throw new Error('연결 코드의 설정 데이터가 손상되었습니다.');
+    }
+    if ((payload.v === 3 && (payload.role !== 'child' || pairPref.deviceRole !== 'child')) ||
+        (payload.v === 2 && ((payload.role !== undefined && payload.role !== 'child') ||
+          (pairPref.deviceRole !== undefined && pairPref.deviceRole !== 'child')))) {
+      throw new Error('지원하지 않는 기기 연결 역할입니다.');
+    }
+    if (isStorageWriteLocked()) throw new Error('저장소 보호 잠금 중에는 기기를 연결할 수 없어요.');
 
     const homeId = payload.home.id;
+    // Never turn an existing local guardian or ambiguous legacy paired verifier into a child.
+    const prefs = getLocalPref();
+    const previousPref = prefs.homes[homeId];
+    if ((getHome(homeId) || previousPref) && !isChildPairedDevice(homeId)) {
+      throw new Error('이 기기에 이미 연결된 보호자 또는 기존 연결 가정입니다. 기존 설정과 PIN을 보호하기 위해 다시 연결하지 않았어요.');
+    }
+    // Persist the child role before importing any records. On pref write failure,
+    // restore memory too; no verifier can be installed or records merged.
+    prefs.homes[homeId] = Object.assign({}, previousPref || createDefaultHomePref(), {
+      familyCode: pairPref.familyCode,
+      scriptUrl: pairPref.scriptUrl,
+      parentPin: '',
+      parentPinHash: '',
+      recoveryCodeHash: '',
+      hasParentPin: true,
+      pinSetupAllowed: false,
+      fromPairCode: true,
+      deviceRole: 'child',
+      showCampfire: pairPref.showCampfire !== false,
+      deviceName: `${payload.home.name} 자녀 기기`
+    });
+    if (!saveAuthPref()) {
+      if (previousPref) prefs.homes[homeId] = previousPref;
+      else delete prefs.homes[homeId];
+      throw new Error('자녀 기기 설정을 저장하지 못했어요. 저장 공간을 확인하고 다시 연결해 주세요.');
+    }
     mergeRecords('home', [payload.home], homeId);
     if (Array.isArray(payload.kids)) mergeRecords('kid', payload.kids, homeId);
     if (Array.isArray(payload.missions)) mergeRecords('mission', payload.missions, homeId);
@@ -978,23 +1070,7 @@
     if (payload.week) mergeRecords('week', [payload.week], homeId);
     if (Array.isArray(payload.buddies)) mergeRecords('buddy', payload.buddies, homeId);
 
-    if (payload.pref) {
-      const importedHash = payload.pref.parentPinHash
-        || (payload.pref.parentPin ? hashSecret(homeId, payload.pref.parentPin) : '');
-      updateHomePref(homeId, {
-        familyCode: payload.pref.familyCode || '',
-        scriptUrl: payload.pref.scriptUrl || '',
-        parentPin: '',
-        parentPinHash: importedHash,
-        recoveryCodeHash: '',
-        hasParentPin: Boolean(importedHash || payload.pref.hasParentPin),
-        pinSetupAllowed: false,
-        fromPairCode: true,
-        showCampfire: payload.pref.showCampfire !== false,
-        deviceName: `${payload.home.name} 기기`
-      });
-    }
-    saveLocalOnly();
+    if (!saveLocalOnly()) throw new Error('자녀 기기 역할은 저장됐지만 학습 기록 저장을 확인하지 못했어요. 저장 공간을 확인하고 다시 연결해 주세요.');
     return payload.home;
   }
 
@@ -1036,6 +1112,7 @@
       if (homeId) {
         const owner = table === 'home' ? row.id : row.home_id;
         if (owner !== homeId) return;
+
       }
       const idx = list.findIndex((x) => x.id === row.id);
       if (idx === -1) { list.push(row); merged++; return; }
@@ -1105,8 +1182,8 @@
         queue = queue.filter((q) => !sentIds.has(q.queue_id));
       }
 
-      const sinceParam = hp.lastSyncAt ? `&since=${encodeURIComponent(hp.lastSyncAt)}` : '';
-      const pullUrl = `${url}${url.includes('?') ? '&' : '?'}action=pull&home_id=${encodeURIComponent(homeId)}&code=${encodeURIComponent(code)}${sinceParam}`;
+      // Compatible full pull avoids missing slow-clock or offline-delayed records on both legacy and updated Apps Script
+      const pullUrl = `${url}${url.includes('?') ? '&' : '?'}action=pull&home_id=${encodeURIComponent(homeId)}&code=${encodeURIComponent(code)}`;
       const pullRes = await fetch(pullUrl, { method: 'GET' });
       if (!pullRes.ok) throw new Error(`pull HTTP ${pullRes.status}`);
       const pullJson = await pullRes.json();
@@ -1888,7 +1965,7 @@
     THEME_PRESETS, STAGE_PRESETS,
     load, loadDemoHomes, save, sync, getState,
     getLocalPref, getHomePref, updateLocalPref, updateHomePref,
-    getHome, getKid, getHomeKids,
+    getHome, getKid, getHomeKids, getVisibleHomeKids,
     createHome, addKidToHome, deleteKidFromHome, deleteHome,
     encodePairCode, applyPairCode,
     getSyncStatus, canSync,
@@ -1903,7 +1980,7 @@
     submitCardForReview, approveCardReview, rejectCardReview, deleteMission, updateReward, deleteReward, setKidPraise,
     exportBackupJson, importBackupJson, healNegativeCoinBalances,
     getStorageHealth, retryLoadLocal, retrySaveLocal, exportRawCorruptedBackup, clearCorruptedLock,
-    hasParentPin, canSetupParentPin, setParentPin, verifyParentPin,
+    hasParentPin, isChildPairedDevice, getHiddenKidIds, restoreHiddenKids, canSetupParentPin, setParentPin, verifyParentPin,
     setRecoveryCode, hasRecoveryMethod, verifyRecoveryCode,
     needsLegacyPinMigration, migrateLegacyLocalHomePin,
     getPinLockRemainingSec, recordPinFailure, resetPinFailures, uid

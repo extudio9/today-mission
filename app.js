@@ -127,6 +127,12 @@
             <button type="button" class="btn btn-outline" id="spot-reject">↩️ 다시 하기</button>
             <button type="button" class="btn btn-ok" id="spot-approve">✅ 확인 · +${card.coin_value}코인</button>
           </div>
+        ` : S.isChildPairedDevice(home.id) ? `
+          <p style="margin:0 0 12px;padding:10px 12px;border-radius:12px;background:#EEF2FF;color:#3730A3;font-size:0.84rem;line-height:1.5;">
+            이 기기는 <strong>자녀 전용 기기</strong>로 연결되어 부모 PIN이 저장되지 않아요.<br/>
+            현장 바로 확인 대신 <strong>확인 대기 제출</strong>을 누르면 보호자 기기에서 승인할 수 있어요.
+          </p>
+          <button type="button" class="btn btn-primary btn-full" id="spot-submit-review" style="margin-bottom:8px;">📨 확인 대기로 제출 (보호자 기기 승인)</button>
         ` : `
           <p style="margin:0 0 12px;padding:10px 12px;border-radius:12px;background:#FEF2F2;color:#991B1B;font-size:0.84rem;font-weight:700;">
             부모 PIN이 설정되지 않아 현장 바로 확인을 사용할 수 없어요.<br/>부모 기기에서 PIN을 먼저 설정해 주세요.
@@ -162,6 +168,17 @@
       return true;
     }
     document.getElementById('spot-cancel').addEventListener('click', closeModal);
+    const submitRevBtn = document.getElementById('spot-submit-review');
+    if (submitRevBtn) {
+      submitRevBtn.addEventListener('click', () => {
+        if (S.getStorageHealth().writeLocked) return showToast('저장소 보호 잠금 상태여서 제출할 수 없어요');
+        if (card.status !== 'pending_review' && !S.submitCardForReview(card.id, Number(card.elapsed_sec) || 0)) return showToast('확인 대기로 제출하지 못했어요');
+        if (!S.getStorageHealth().lastSaveOk) return showToast('제출 저장을 확인하지 못했어요. 저장 공간을 확인해 주세요');
+        closeModal();
+        showToast('확인 대기로 제출했어요! 보호자 기기에서 승인해 주세요 📨');
+        renderK1();
+      });
+    }
     const approveBtn = document.getElementById('spot-approve');
     const rejectBtn = document.getElementById('spot-reject');
     if (approveBtn) {
@@ -584,7 +601,7 @@
     // 2) 기기가 특정 가정으로 고정된 경우
     if (lockedId && S.getHome(lockedId)) {
       const home = S.getHome(lockedId);
-      const kids = S.getHomeKids(lockedId);
+      const kids = S.getVisibleHomeKids(lockedId);
       const kidCards = kids.map((kid) => {
         const isLast = pref.lastKidId === kid.id;
         return `
@@ -614,7 +631,7 @@
     } else {
       // 3) 오픈 모드 (가정 카드 + 우리 집 만들기 + 연결 코드)
       const homeCards = st.home.map((home) => {
-        const kids = S.getHomeKids(home.id);
+        const kids = S.getVisibleHomeKids(home.id);
         const kidButtons = kids.map((kid) => `
           <button type="button" class="profile-card" style="min-height:76px;padding:12px 14px;flex-direction:row;text-align:left;border-color:${pref.lastKidId === kid.id ? esc(kid.color) : 'var(--line)'}" data-kid-id="${esc(kid.id)}">
             <div class="p-avatar" style="width:46px;height:46px;font-size:24px;border-radius:14px;background:${esc(kid.color_soft)}">${esc(kid.avatar)}</div>
@@ -1591,7 +1608,8 @@
           <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">저장소 보호 잠금 중이에요</h2>
           <p class="muted" style="margin:0 0 14px;font-size:0.88rem;line-height:1.55;">
             기기 저장소 읽기 실패 또는 데이터 손상이 감지되어 원본 보호 잠금 상태입니다.<br/>
-            잠금 중에는 보호자 진입이나 PIN 전환을 진행할 수 없어요. 상단 경고 배너에서 <strong>백업 내보내기</strong> 또는 <strong>다시 읽기</strong>를 먼저 진행해 주세요.
+            잠금 중에는 보호자 진입이나 PIN 전환을 진행할 수 없어요.<br/>
+            ① 상단 배너에서 <strong>백업 내보내기</strong>로 원본을 보관하고 ② <strong>다시 읽기</strong>를 시도해 주세요. 자동 덮어쓰기는 실행되지 않습니다.
           </p>
           <button type="button" class="btn btn-primary btn-full" id="btn-storage-lock-close">확인</button>
         </div>
@@ -1606,6 +1624,21 @@
     }
     const home = S.getHome(homeId);
     if (!home) return;
+    if (S.isChildPairedDevice(homeId)) {
+      openModal(`
+        <div style="text-align:left;">
+          <div class="modal-emoji" style="text-align:center;">📱</div>
+          <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">자녀 전용으로 연결된 기기예요</h2>
+          <p class="muted" style="margin:0 0 14px;font-size:0.86rem;line-height:1.55;">
+            보안을 위해 자녀 기기에는 <strong>${esc(home.name)}</strong>의 보호자 PIN과 복구 정보가 저장되지 않습니다.<br/>
+            부모 설정, 미션·보상 승인, PIN 변경은 <strong>보호자 기기</strong>에서 진행해 주세요. 아이가 미션을 완료하면 '확인 대기'로 제출되어 보호자 기기에서 승인할 수 있어요.
+          </p>
+          <button type="button" class="btn btn-primary btn-full" id="btn-child-device-close">확인</button>
+        </div>
+      `);
+      document.getElementById('btn-child-device-close').addEventListener('click', closeModal);
+      return;
+    }
     const hasPin = S.hasParentPin(homeId);
     const isSetup = !hasPin && S.canSetupParentPin(homeId);
 
@@ -1669,14 +1702,14 @@
                 const ok = S.setParentPin(homeId, entered);
                 if (!ok) return;
                 activeParentHomeId = homeId;
-                p2KidId = (S.getHomeKids(homeId)[0] || {}).id || null;
+                p2KidId = (S.getVisibleHomeKids(homeId)[0] || {}).id || null;
                 closeModal();
                 showToast(`${home.name} 부모 PIN이 저장됐어요`);
                 navigate('p1');
               } else if (S.verifyParentPin(homeId, entered)) {
                 S.resetPinFailures(homeId);
                 activeParentHomeId = homeId;
-                p2KidId = (S.getHomeKids(homeId)[0] || {}).id || null;
+                p2KidId = (S.getVisibleHomeKids(homeId)[0] || {}).id || null;
                 closeModal();
                 navigate('p1');
               } else {
@@ -1717,9 +1750,9 @@
         <div class="modal-emoji" style="text-align:center;">🛡️</div>
         <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">기존 로컬 가정 안전 백업 · PIN 전환</h2>
         <p class="muted" style="margin:0 0 12px;font-size:0.85rem;line-height:1.55;">
-          <strong>${esc(home.name)}</strong>은 이전 버전(v2.6.0 이하)에서 PIN 없이 만든 로컬 가정입니다.<br/>
-          보안 강화를 위해 부모 화면이 바로 열리지 않으며, <strong>기존 학습 기록은 모두 보존</strong>됩니다.
-          먼저 데이터를 백업한 뒤 보호자 본인 확인을 거쳐 새 부모 PIN과 전용 복구 코드를 설정해 주세요.
+          <strong>${esc(home.name)}</strong>은 이전 버전(v2.6.0 이하)에서 PIN 없이 만든 로컬 가정입니다. <strong>기존 학습 기록은 모두 보존</strong>됩니다.<br/>
+          이 가정에는 사전에 등록된 보호자 비밀(PIN·복구 코드)이 없어, 가정 이름 입력이나 같은 기기에서 내려받은 백업만으로는 기술적으로 보호자 본인 여부를 검증할 수 없습니다.
+          아래 단계는 실수 방지 및 새 보호자 PIN·복구 코드 전환을 위한 안내 절차입니다.
         </p>
         <button type="button" class="btn btn-soft btn-full" id="btn-legacy-backup" style="margin-bottom:12px;">💾 기존 데이터 백업 다운로드 (JSON)</button>
         <div class="divider" style="margin:10px 0;"></div>
@@ -1775,7 +1808,7 @@
         return showToast(res.message || '전환을 완료하지 못했어요');
       }
       activeParentHomeId = home.id;
-      p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null;
+      p2KidId = (S.getVisibleHomeKids(home.id)[0] || {}).id || null;
       closeModal();
       showToast(`${home.name} 부모 PIN과 복구 코드 등록을 완료했어요`);
       navigate('p1');
@@ -1796,7 +1829,7 @@
           <h2 style="margin:0 0 8px;font-size:1.15rem;">🔐 ${esc(home.name)} 부모 PIN 복구 안내</h2>
           <p class="muted" style="margin:0 0 12px;font-size:0.86rem;line-height:1.55;">
             ${isPaired
-              ? '이 기기는 <strong>기기 연결 코드로 합류한 자녀/보조 기기</strong>입니다. 보안상 가족 동기화 코드만으로는 부모 PIN을 재설정할 수 없어요.<br/>부모 기기에서 보호자 전용 복구 코드로 PIN을 변경한 뒤, 최신 <strong>기기 연결 코드</strong>를 다시 연결해 주세요.'
+              ? '이 기기는 <strong>기기 연결 코드로 합류한 자녀/보조 기기</strong>입니다. 보안상 가족 동기화 코드만으로는 부모 PIN을 재설정할 수 없어요.<br/>기존 보호자 기기에서 보호자 전용 복구 코드로 PIN을 변경해 주세요. 새 기기 연결 코드는 자녀 전용이며 보호자 권한을 부여하지 않습니다.'
               : '이 기기에는 미리 설정된 <strong>보호자 전용 복구 코드</strong>가 없어 보안상 앱 안에서 PIN을 바로 재설정할 수 없어요. (가족 동기화 코드는 동기화 전용이며 PIN 복구에 사용되지 않습니다.)<br/>기존 학습 기록은 안전하게 보존됩니다. 아래 버튼으로 먼저 <strong>현재 데이터를 백업(JSON)</strong>해 둔 뒤 복구 절차를 진행해 주세요.'}
           </p>
           ${!isPaired ? `<button type="button" class="btn btn-primary btn-full" id="reset-safe-backup" style="margin-bottom:8px;">💾 기존 데이터 백업 다운로드 (JSON)</button>` : ''}
@@ -1863,7 +1896,7 @@
       const ok = S.setParentPin(home.id, newPin);
       if (!ok) return;
       activeParentHomeId = home.id;
-      p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null;
+      p2KidId = (S.getVisibleHomeKids(home.id)[0] || {}).id || null;
       closeModal();
       showToast('새 부모 PIN으로 변경했어요');
       navigate('p1');
@@ -1871,7 +1904,7 @@
   }
 
   function requireParentHome() {
-    if (!activeParentHomeId || !S.getHome(activeParentHomeId)) { navigate('k0'); return null; }
+    if (!activeParentHomeId || !S.getHome(activeParentHomeId) || S.isChildPairedDevice(activeParentHomeId)) { navigate('k0'); return null; }
     return S.getHome(activeParentHomeId);
   }
 
@@ -1910,9 +1943,9 @@
     const pendingRewards = S.getState().reward.filter((r) => r.home_id === home.id && r.status === 'requested').length;
     const pendingReviews = S.getState().day_card.filter((c) => c.home_id === home.id && c.status === 'pending_review');
     const pendingReviewsHtml = pendingReviews.length === 0 ? '' : `
-      <div class="panel" style="margin-bottom:14px;border:2px solid #F59E0B;background:#FFFBEB;">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
-          <h3 style="margin:0;font-size:1.05rem;color:#92400E;">🔔 부모 확인 대기 미션 (${pendingReviews.length}건)</h3>
+      <div class="panel" style="margin-bottom:14px;border:2px solid #F59E0B;background:#FFFBEB;overflow-x:hidden;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+          <h3 style="margin:0;font-size:1.02rem;color:#92400E;">🔔 부모 확인 대기 미션 (${pendingReviews.length}건)</h3>
           <span class="badge warn">실제 집중 시간 검토</span>
         </div>
         ${pendingReviews.map((c) => {
@@ -1922,17 +1955,17 @@
           const pct = Math.min(100, Math.round((elapsed / targetSec) * 100));
           const shortWarn = pct < 50;
           return `
-            <div class="mission-edit-item" style="background:#FFFFFF;border-radius:12px;padding:10px 12px;margin-bottom:8px;border:1px solid ${shortWarn ? '#FCA5A5' : '#FDE68A'};">
-              <div>
-                <div style="font-weight:800;font-size:0.93rem;">${ck ? `${esc(ck.avatar)} ${esc(ck.name)}` : '자녀'} · ${esc(c.title)}</div>
-                <div class="muted" style="font-size:0.82rem;">
+            <div class="mission-edit-item" style="background:#FFFFFF;border-radius:12px;padding:10px 12px;margin-bottom:8px;border:1px solid ${shortWarn ? '#FCA5A5' : '#FDE68A'};display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+              <div style="flex:1 1 170px;min-width:0;overflow-wrap:anywhere;word-break:break-word;">
+                <div style="font-weight:800;font-size:0.92rem;">${ck ? `${esc(ck.avatar)} ${esc(ck.name)}` : '자녀'} · ${esc(c.title)}</div>
+                <div class="muted" style="font-size:0.81rem;">
                   실제 집중 <strong style="color:${shortWarn ? 'var(--danger)' : 'var(--ok)'};">${esc(formatFocusDuration(elapsed))}</strong> / 목표 ${c.minutes}분 (${pct}%)
                   ${shortWarn ? ' · <strong style="color:var(--danger);">⚠️ 조기 완료</strong>' : ' · 정상 집중'}
                 </div>
               </div>
-              <div style="display:flex;gap:6px;flex-shrink:0;">
-                <button type="button" class="btn btn-ok btn-sm" data-rev-approve="${esc(c.id)}">✅ 확인 (+${c.coin_value})</button>
-                <button type="button" class="btn btn-outline btn-sm" data-rev-reject="${esc(c.id)}">↩️ 다시</button>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;flex:0 1 auto;max-width:100%;">
+                <button type="button" class="btn btn-ok btn-sm" style="flex:1 1 auto;white-space:nowrap;" data-rev-approve="${esc(c.id)}">✅ 확인 (+${c.coin_value})</button>
+                <button type="button" class="btn btn-outline btn-sm" style="flex:1 1 auto;white-space:nowrap;" data-rev-reject="${esc(c.id)}">↩️ 다시</button>
               </div>
             </div>
           `;
@@ -2005,7 +2038,7 @@
         <div class="panel">
           <div class="gauge-head">
             <span class="gauge-title">🏠 ${esc(home.name)} (${esc(S.getWeekRangeLabel(wk.week_id))})</span>
-            <span class="gauge-num tabular" style="color:var(--parent)">${homeTotal} / ${homeGoal}</span>
+            <span class="gauge-num tabular" style="color:var(--parent)">주간 실천 ${homeTotal} / ${homeGoal}건</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${homePct}%;background:var(--parent);"></div></div>
           <p class="muted" style="margin:10px 0 0;">우리 집 보상: ${esc(wk.reward_text)}</p>
@@ -2144,10 +2177,12 @@
       const minDone = S.getTodayMinimumDone(targetKid.id);
       const curBal = S.getCoinBalance(targetKid.id);
       const statusMeta = {
-        planned: { label: '대기', cls: '' },
-        ready: { label: '대기', cls: '' },
+        planned: { label: '예정', cls: '' },
+        ready: { label: '예정', cls: '' },
         running: { label: '진행 중', cls: 'warn' },
         in_progress: { label: '진행 중', cls: 'warn' },
+        pending_review: { label: '확인 대기', cls: 'warn' },
+        skipped: { label: '건너뜀', cls: '' },
         done: { label: '완료', cls: 'ok' }
       };
 
@@ -2190,7 +2225,7 @@
         </div>
 
         <div style="margin-bottom:12px;">
-          <div style="font-weight:700;font-size:0.88rem;margin-bottom:6px;">오늘의 미션 카드 (${todayCards.filter((c) => c.status === 'done').length}/${todayCards.length} 완료)</div>
+          <div style="font-weight:700;font-size:0.88rem;margin-bottom:6px;">오늘의 미션 카드 (완료 ${todayCards.filter((c) => c.status === 'done').length} · 확인대기 ${todayCards.filter((c) => c.status === 'pending_review').length} / 총 ${todayCards.length}건)</div>
           ${cardsHtml}
           <div class="mission-edit-item" style="margin-top:6px;">
             <div>
@@ -2327,7 +2362,7 @@
     const el = document.getElementById('screen-p2');
     const st = S.getState();
     const wk = S.ensureCurrentWeek(home.id);
-    const kids = S.getHomeKids(home.id);
+    const kids = S.getVisibleHomeKids(home.id);
     let kid = kids.find((k) => k.id === p2KidId) || kids[0];
     if (!kid) return;
     p2KidId = kid.id;
@@ -2379,14 +2414,14 @@
         <div class="panel">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
             <div style="display:flex;gap:6px;flex-wrap:wrap;">${kidTabs}</div>
-            <button type="button" class="btn btn-soft btn-sm" id="btn-add-kid">+ 자녀 추가</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;"><button type="button" class="btn btn-soft btn-sm" id="btn-add-kid">+ 자녀 추가</button>${S.getHiddenKidIds(home.id).length ? `<button type="button" class="btn btn-outline btn-sm" id="btn-restore-kids">숨긴 자녀 다시 표시 (${S.getHiddenKidIds(home.id).length})</button>` : ""}</div>
           </div>
 
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
             <span class="muted">${esc(kid.grade)} · 최소선 <strong>${kid.min_minutes}분</strong> (${esc(kid.min_label)})</span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn btn-outline btn-sm" id="btn-edit-kid">자녀·최소선 수정</button>
-              ${kids.length > 1 ? `<button type="button" class="btn btn-outline btn-sm" id="btn-del-kid" style="color:var(--danger);border-color:#FECACA;">삭제</button>` : ''}
+              ${kids.length > 1 ? `<button type="button" class="btn btn-outline btn-sm" id="btn-del-kid" style="color:var(--danger);border-color:#FECACA;">${S.canSync(home.id) ? "숨기기" : "삭제"}</button>` : ''}
             </div>
           </div>
 
@@ -2452,6 +2487,8 @@
     });
 
     document.getElementById('btn-add-kid').addEventListener('click', () => openAddKidModal(home));
+    const restoreKids = document.getElementById('btn-restore-kids');
+    if (restoreKids) restoreKids.addEventListener('click', () => { if (S.restoreHiddenKids(home.id)) { showToast('숨긴 자녀를 다시 표시했어요'); renderP2(); } else showToast('복원 설정을 저장하지 못했어요'); });
     document.getElementById('btn-edit-kid').addEventListener('click', () => openEditKidModal(home, kid));
 
     const delKidBtn = document.getElementById('btn-del-kid');
@@ -2459,18 +2496,18 @@
       delKidBtn.addEventListener('click', () => {
         openModal(`
           <div class="modal-emoji">⚠️</div>
-          <h2 style="margin:0 0 8px;">${esc(kid.name)} 프로필을 삭제할까요?</h2>
-          <p class="muted" style="margin:0 0 20px;">${esc(kid.name)}의 미션과 코인 기록이 이 기기에서 삭제돼요</p>
+          <h2 style="margin:0 0 8px;">${esc(kid.name)} 프로필을 ${S.canSync(home.id) ? "숨길까요?" : "삭제할까요?"}</h2>
+          <p class="muted" style="margin:0 0 20px;line-height:1.5;">${S.canSync(home.id) ? `${esc(kid.name)} 프로필을 <strong>이 기기의 프로필 선택과 미션 설정 목록에서만 숨겨요.</strong> 이 기기와 구글 시트의 학습 기록·코인·가족 집계·승인 대기는 보존돼요. 미션 설정에서 다시 표시할 수 있어요.` : `${esc(kid.name)}의 미션과 코인 기록이 이 기기에서 삭제돼요.`}</p>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
             <button type="button" class="btn btn-outline" id="dk-cancel">취소</button>
-            <button type="button" class="btn btn-dark" style="background:var(--danger);" id="dk-confirm">삭제</button>
+            <button type="button" class="btn btn-dark" style="background:var(--danger);" id="dk-confirm">${S.canSync(home.id) ? "숨기기" : "삭제"}</button>
           </div>
         `);
         document.getElementById('dk-cancel').addEventListener('click', closeModal);
         document.getElementById('dk-confirm').addEventListener('click', () => {
           const res = S.deleteKidFromHome(home.id, kid.id);
           closeModal();
-          if (res.ok) { p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null; showToast(`${kid.name} 프로필을 삭제했어요`); renderP2(); }
+          if (res.ok) { p2KidId = (S.getVisibleHomeKids(home.id)[0] || {}).id || null; showToast(`${kid.name} 프로필을 ${res.hidden ? "숨겼어요" : "삭제했어요"}`); renderP2(); }
           else showToast(res.reason || '삭제할 수 없어요');
         });
       });
@@ -3026,7 +3063,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.4</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.5</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -3152,7 +3189,7 @@
       openModal(`
         <div class="modal-emoji">⚠️</div>
         <h2 style="margin:0 0 8px;">${esc(home.name)}을(를) 삭제할까요?</h2>
-        <p class="muted" style="margin:0 0 20px;">이 기기에 저장된 ${esc(home.name)}의 모든 자녀·미션·기록이 삭제돼요</p>
+        <p class="muted" style="margin:0 0 20px;line-height:1.5;">${S.canSync(home.id) ? `<strong>이 기기에서만 ${esc(home.name)} 연결을 해제하고 목록에서 제거</strong>해요. 구글 시트에 저장된 가족 기록은 유지돼요. 아직 동기화되지 않은 기록이 있으면 연결 해제할 수 없어요.` : `이 기기에 저장된 ${esc(home.name)}의 모든 자녀·미션·기록이 삭제돼요.`}</p>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
           <button type="button" class="btn btn-outline" id="dh-cancel">취소</button>
           <button type="button" class="btn btn-dark" style="background:var(--danger);" id="dh-confirm">삭제</button>
@@ -3160,7 +3197,8 @@
       `);
       document.getElementById('dh-cancel').addEventListener('click', closeModal);
       document.getElementById('dh-confirm').addEventListener('click', () => {
-        S.deleteHome(home.id);
+        const result = S.deleteHome(home.id);
+        if (!result.ok) { closeModal(); showToast(result.reason || '삭제할 수 없어요'); return; }
         activeParentHomeId = null;
         closeModal();
         showToast(`${home.name}을(를) 삭제했어요`);
@@ -3231,7 +3269,7 @@
     if (initialHash) {
       currentRoute = initialHash;
     } else if (pref.lockedHomeId && S.getHome(pref.lockedHomeId)) {
-      const homeKids = S.getHomeKids(pref.lockedHomeId);
+      const homeKids = S.getVisibleHomeKids(pref.lockedHomeId);
       if (homeKids.length === 1) { activeKidId = homeKids[0].id; currentRoute = 'k1'; }
       else currentRoute = 'k0';
     } else {

@@ -7,15 +7,15 @@
  */
 
 const TABLES = {
-  home: ['id', 'name', 'peer_group', 'updated_at'],
-  kid: ['id', 'home_id', 'name', 'grade', 'avatar', 'color', 'color_soft', 'blocks_per_day', 'min_minutes', 'board_mode', 'min_label', 'level_names', 'is_young', 'praise_msg', 'praise_at', 'avatar_state', 'updated_at'],
-  mission: ['id', 'home_id', 'kid_id', 'title', 'detail', 'minutes', 'coin', 'days', 'sort', 'active', 'deleted', 'updated_at'],
-  day_card: ['id', 'home_id', 'kid_id', 'date', 'slot', 'mission_id', 'title', 'detail', 'minutes', 'coin_value', 'status', 'started_at', 'paused_ms', 'paused_at', 'ended_at', 'elapsed_sec', 'flipped', 'updated_at'],
-  coin: ['id', 'home_id', 'kid_id', 'created_at', 'kind', 'delta', 'ref_id', 'note', 'device'],
-  reward: ['id', 'home_id', 'target_kid_id', 'name', 'price', 'status', 'requested_by', 'requested_at', 'approved_at', 'deleted', 'updated_at'],
-  week: ['id', 'week_id', 'home_id', 'start_date', 'goal', 'reward_text', 'weekly_reward_cap', 'updated_at'],
-  review: ['id', 'home_id', 'week_id', 'kid_id', 'good', 'change', 'reward', 'updated_at'],
-  buddy: ['id', 'home_id', 'kid_id', 'name', 'role', 'avatar', 'active', 'updated_at']
+  home: ['id', 'name', 'peer_group', 'updated_at', 'server_updated_at'],
+  kid: ['id', 'home_id', 'name', 'grade', 'avatar', 'color', 'color_soft', 'blocks_per_day', 'min_minutes', 'board_mode', 'min_label', 'level_names', 'is_young', 'praise_msg', 'praise_at', 'avatar_state', 'updated_at', 'server_updated_at'],
+  mission: ['id', 'home_id', 'kid_id', 'title', 'detail', 'minutes', 'coin', 'days', 'sort', 'active', 'deleted', 'updated_at', 'server_updated_at'],
+  day_card: ['id', 'home_id', 'kid_id', 'date', 'slot', 'mission_id', 'title', 'detail', 'minutes', 'coin_value', 'status', 'started_at', 'paused_ms', 'paused_at', 'ended_at', 'elapsed_sec', 'flipped', 'updated_at', 'server_updated_at'],
+  coin: ['id', 'home_id', 'kid_id', 'created_at', 'kind', 'delta', 'ref_id', 'note', 'device', 'server_updated_at'],
+  reward: ['id', 'home_id', 'target_kid_id', 'name', 'price', 'status', 'requested_by', 'requested_at', 'approved_at', 'deleted', 'updated_at', 'server_updated_at'],
+  week: ['id', 'week_id', 'home_id', 'start_date', 'goal', 'reward_text', 'weekly_reward_cap', 'updated_at', 'server_updated_at'],
+  review: ['id', 'home_id', 'week_id', 'kid_id', 'good', 'change', 'reward', 'updated_at', 'server_updated_at'],
+  buddy: ['id', 'home_id', 'kid_id', 'name', 'role', 'avatar', 'active', 'updated_at', 'server_updated_at']
 };
 
 const CARD_RANK = { planned: 0, running: 1, skipped: 2, pending_review: 2.5, done: 3 };
@@ -105,7 +105,7 @@ function doGet(e) {
           obj[h] = v;
         });
         if (!obj.id || !belongsToHome(name, obj, homeId)) return;
-        const ts = String(obj.updated_at || obj.created_at || '');
+        const ts = String(obj.server_updated_at || obj.updated_at || obj.created_at || '');
         if (!since || ts >= since) rows.push(obj);
       });
       data[name] = rows;
@@ -166,6 +166,7 @@ function doPost(e) {
         const previous = existIdx !== undefined && existIdx >= 0 ? existingValues[existIdx] : null;
         if (previous && table !== 'home' && String(previous[headers.indexOf('home_id')]) !== String(rowObj.home_id)) return;
         const serialized = headers.map((h, i) => {
+          if (h === 'server_updated_at') return serverTime;
           if (TABLES[table].indexOf(h) === -1 || !Object.prototype.hasOwnProperty.call(rowObj, h)) return previous ? previous[i] : '';
           const val = rowObj[h];
           if (Array.isArray(val) || (val && typeof val === 'object')) return JSON.stringify(val);
