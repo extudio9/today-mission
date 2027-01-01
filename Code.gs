@@ -8,28 +8,47 @@
 
 const TABLES = {
   home: ['id', 'name', 'peer_group', 'updated_at'],
-  kid: ['id', 'home_id', 'name', 'grade', 'avatar', 'color', 'color_soft', 'blocks_per_day', 'min_minutes', 'board_mode', 'min_label', 'level_names', 'is_young', 'updated_at'],
-  mission: ['id', 'home_id', 'kid_id', 'title', 'detail', 'minutes', 'coin', 'days', 'sort', 'active', 'updated_at'],
-  day_card: ['id', 'home_id', 'kid_id', 'date', 'slot', 'mission_id', 'title', 'detail', 'minutes', 'coin_value', 'status', 'started_at', 'paused_ms', 'paused_at', 'ended_at', 'flipped', 'updated_at'],
+  kid: ['id', 'home_id', 'name', 'grade', 'avatar', 'color', 'color_soft', 'blocks_per_day', 'min_minutes', 'board_mode', 'min_label', 'level_names', 'is_young', 'praise_msg', 'praise_at', 'avatar_state', 'updated_at'],
+  mission: ['id', 'home_id', 'kid_id', 'title', 'detail', 'minutes', 'coin', 'days', 'sort', 'active', 'deleted', 'updated_at'],
+  day_card: ['id', 'home_id', 'kid_id', 'date', 'slot', 'mission_id', 'title', 'detail', 'minutes', 'coin_value', 'status', 'started_at', 'paused_ms', 'paused_at', 'ended_at', 'elapsed_sec', 'flipped', 'updated_at'],
   coin: ['id', 'home_id', 'kid_id', 'created_at', 'kind', 'delta', 'ref_id', 'note', 'device'],
-  reward: ['id', 'home_id', 'target_kid_id', 'name', 'price', 'status', 'requested_by', 'requested_at', 'approved_at', 'updated_at'],
+  reward: ['id', 'home_id', 'target_kid_id', 'name', 'price', 'status', 'requested_by', 'requested_at', 'approved_at', 'deleted', 'updated_at'],
   week: ['id', 'week_id', 'home_id', 'start_date', 'goal', 'reward_text', 'weekly_reward_cap', 'updated_at'],
   review: ['id', 'home_id', 'week_id', 'kid_id', 'good', 'change', 'reward', 'updated_at'],
   buddy: ['id', 'home_id', 'kid_id', 'name', 'role', 'avatar', 'active', 'updated_at']
 };
 
-const CARD_RANK = { planned: 0, running: 1, skipped: 2, done: 3 };
+const CARD_RANK = { planned: 0, running: 1, skipped: 2, pending_review: 2.5, done: 3 };
+
+// Use the actual header order in existing family sheets. Add missing fields
+// at the end without shifting existing columns or reinterpreting their values.
+function getTableHeaders(sh, name, appendMissing) {
+  const expected = TABLES[name];
+  if (sh.getLastRow() === 0) {
+    if (!appendMissing) return [];
+    sh.getRange(1, 1, 1, expected.length).setValues([expected]);
+    sh.setFrozenRows(1);
+    return expected.slice();
+  }
+  const headers = sh.getRange(1, 1, 1, Math.max(1, sh.getLastColumn())).getValues()[0].map(String);
+  const recognized = headers.filter((h) => expected.indexOf(h) !== -1);
+  if (headers.indexOf('id') === -1 || (name !== 'home' && headers.indexOf('home_id') === -1) || new Set(recognized).size !== recognized.length) {
+    throw new Error('invalid header layout: ' + name);
+  }
+  const missing = expected.filter((h) => headers.indexOf(h) === -1);
+  if (appendMissing && missing.length) {
+    sh.getRange(1, headers.length + 1, 1, missing.length).setValues([missing]);
+    headers.push(...missing);
+  }
+  return headers;
+}
 
 function setupSheets() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   Object.keys(TABLES).forEach((name) => {
     let sh = ss.getSheetByName(name);
     if (!sh) sh = ss.insertSheet(name);
-    const headers = TABLES[name];
-    if (sh.getLastRow() === 0) {
-      sh.getRange(1, 1, 1, headers.length).setValues([headers]);
-      sh.setFrozenRows(1);
-    }
+    getTableHeaders(sh, name, true);
   });
 }
 
@@ -70,12 +89,13 @@ function doGet(e) {
     Object.keys(TABLES).forEach((name) => {
       const sh = ss.getSheetByName(name);
       if (!sh || sh.getLastRow() < 2) { data[name] = []; return; }
-      const headers = TABLES[name];
+      const headers = getTableHeaders(sh, name, false);
       const values = sh.getRange(2, 1, sh.getLastRow() - 1, headers.length).getValues();
       const rows = [];
       values.forEach((rowArr) => {
         const obj = {};
         headers.forEach((h, i) => {
+          if (TABLES[name].indexOf(h) === -1) return;
           let v = rowArr[i];
           if (h === 'level_names' && typeof v === 'string' && v.startsWith('[')) {
             try { v = JSON.parse(v); } catch (_) {}
@@ -124,19 +144,16 @@ function doPost(e) {
 
     Object.keys(grouped).forEach((table) => {
       let sh = ss.getSheetByName(table);
-      const headers = TABLES[table];
-      if (!sh) {
-        sh = ss.insertSheet(table);
-        sh.getRange(1, 1, 1, headers.length).setValues([headers]);
-        sh.setFrozenRows(1);
-      }
+      if (!sh) sh = ss.insertSheet(table);
+      const headers = getTableHeaders(sh, table, true);
+      const idIdx = headers.indexOf('id');
 
       const lastRow = sh.getLastRow();
       const idMap = {};
       let existingValues = [];
       if (lastRow >= 2) {
         existingValues = sh.getRange(2, 1, lastRow - 1, headers.length).getValues();
-        existingValues.forEach((r, idx) => { idMap[String(r[0])] = idx; });
+        existingValues.forEach((r, idx) => { idMap[String(r[idIdx])] = idx; });
       }
 
       const appends = [];
@@ -145,13 +162,16 @@ function doPost(e) {
 
       grouped[table].forEach((rowObj) => {
         const id = String(rowObj.id);
-        const serialized = headers.map((h) => {
+        const existIdx = idMap[id];
+        const previous = existIdx !== undefined && existIdx >= 0 ? existingValues[existIdx] : null;
+        if (previous && table !== 'home' && String(previous[headers.indexOf('home_id')]) !== String(rowObj.home_id)) return;
+        const serialized = headers.map((h, i) => {
+          if (TABLES[table].indexOf(h) === -1 || !Object.prototype.hasOwnProperty.call(rowObj, h)) return previous ? previous[i] : '';
           const val = rowObj[h];
           if (Array.isArray(val) || (val && typeof val === 'object')) return JSON.stringify(val);
           return (val === undefined || val === null) ? '' : val;
         });
 
-        const existIdx = idMap[id];
         if (existIdx === undefined) { appends.push(serialized); idMap[id] = -1; written++; return; }
         if (existIdx === -1 || table === 'coin') return;
 

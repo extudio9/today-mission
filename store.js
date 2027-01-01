@@ -492,7 +492,7 @@
     };
   }
 
-  const CARD_STATUS_RANK = { planned: 0, running: 1, skipped: 2, done: 3 };
+  const CARD_STATUS_RANK = { planned: 0, running: 1, skipped: 2, pending_review: 2.5, done: 3 };
 
   function mergeRecords(table, incomingRows, homeId) {
     if (!Array.isArray(incomingRows) || !incomingRows.length) return 0;
@@ -607,29 +607,79 @@
     if (!kid) return [];
     const today = formatDateLocal(new Date());
     const dayKey = getDayKey(new Date());
-    // 일요일도 부모가 'sun' 요일에 미션을 배정한 경우에만 카드를 생성 (미배정 시 기존처럼 쉬는 날 유지)
-
-    const existing = state.day_card.filter((c) => c.kid_id === kidId && c.date === today);
-    if (existing.length > 0) return existing.sort((a, b) => (a.slot || 0) - (b.slot || 0));
-
-    const templates = state.mission
-      .filter((m) => m.kid_id === kidId && m.active && String(m.days || '').includes(dayKey))
-      .sort((a, b) => (a.sort || 0) - (b.sort || 0));
-
     const nowIso = new Date().toISOString();
-    const created = templates.map((m, i) => ({
-      id: `dc_${today}_${kidId}_${m.id}`, home_id: kid.home_id, kid_id: kidId,
-      date: today, slot: i + 1, mission_id: m.id,
-      title: m.title, detail: m.detail || '', minutes: Number(m.minutes) || 15, coin_value: Number(m.coin) || 1,
-      status: 'planned', started_at: '', paused_ms: 0, paused_at: '', ended_at: '',
-      flipped: false, updated_at: nowIso
-    }));
 
-    if (created.length > 0) {
-      state.day_card.push(...created);
-      save(created.map((row) => ({ table: 'day_card', row })), kid.home_id);
+    // 오늘 요일에 활성화된 최신 부모 미션 템플릿 목록
+    const templates = state.mission
+      .filter((m) => m.kid_id === kidId && m.active && !m.deleted && String(m.days || '').split(',').map((s) => s.trim()).includes(dayKey))
+      .sort((a, b) => (a.sort || 0) - (b.sort || 0));
+    const tplMap = new Map(templates.map((m, idx) => [m.id, { m, slot: idx + 1 }]));
+
+    const changed = [];
+    let mutatedLocal = false;
+
+    // 1) 삭제·비활성화·요일 제외된 미션의 'planned'(미진행) 카드는 오늘 목록에서 즉시 제거 (진행 중·완료 카드는 보존)
+    for (let i = state.day_card.length - 1; i >= 0; i--) {
+      const c = state.day_card[i];
+      if (c.kid_id !== kidId || c.date !== today) continue;
+      if (!tplMap.has(c.mission_id)) {
+        if (c.status === 'planned') {
+          state.day_card.splice(i, 1);
+          mutatedLocal = true;
+        }
+      }
     }
-    return created;
+
+    // 2) 기존 오늘 카드 중 수정된 미션(제목·설명·분·코인·순서) 즉시 동기화
+    const existingByMission = new Map();
+    state.day_card.forEach((c) => {
+      if (c.kid_id !== kidId || c.date !== today) return;
+      existingByMission.set(c.mission_id, c);
+      const entry = tplMap.get(c.mission_id);
+      if (!entry) return;
+      const { m, slot } = entry;
+      const nextMin = Number(m.minutes) || 15;
+      const nextCoin = Number(m.coin) || 1;
+      const nextDetail = m.detail || '';
+      if (c.status === 'planned') {
+        if (c.title !== m.title || c.detail !== nextDetail || Number(c.minutes) !== nextMin || Number(c.coin_value) !== nextCoin || Number(c.slot) !== slot) {
+          c.title = m.title;
+          c.detail = nextDetail;
+          c.minutes = nextMin;
+          c.coin_value = nextCoin;
+          c.slot = slot;
+          c.updated_at = nowIso;
+          changed.push({ table: 'day_card', row: c });
+        }
+      } else if (c.title !== m.title || c.detail !== nextDetail || Number(c.slot) !== slot) {
+        c.title = m.title;
+        c.detail = nextDetail;
+        c.slot = slot;
+        c.updated_at = nowIso;
+        changed.push({ table: 'day_card', row: c });
+      }
+    });
+
+    // 3) 새로 추가되거나 오늘 요일에 새로 켜진 미션 카드 즉시 생성
+    templates.forEach((m, idx) => {
+      if (existingByMission.has(m.id)) return;
+      const row = {
+        id: `dc_${today}_${kidId}_${m.id}`, home_id: kid.home_id, kid_id: kidId,
+        date: today, slot: idx + 1, mission_id: m.id,
+        title: m.title, detail: m.detail || '', minutes: Number(m.minutes) || 15, coin_value: Number(m.coin) || 1,
+        status: 'planned', started_at: '', paused_ms: 0, paused_at: '', ended_at: '',
+        flipped: false, updated_at: nowIso
+      };
+      state.day_card.push(row);
+      changed.push({ table: 'day_card', row });
+    });
+
+    if (changed.length > 0) save(changed, kid.home_id);
+    else if (mutatedLocal) saveLocalOnly();
+
+    return state.day_card
+      .filter((c) => c.kid_id === kidId && c.date === today)
+      .sort((a, b) => (a.slot || 0) - (b.slot || 0));
   }
 
   // ---- 계산 함수 ----
@@ -644,32 +694,45 @@
       .reduce((s, c) => s + (Number(c.delta) || 0), 0);
   }
 
-  function getWeekCoins(kidId, weekStartStr) {
+  function getWeekMissionCount(kidId, weekStartStr) {
     const start = weekStartStr || getWeekStartStr(new Date());
     const startDt = parseDateLocal(start).getTime();
     const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
-    const total = getState().coin
-      .filter((c) => {
-        if (c.kid_id !== kidId || c.kind === 'spend') return false;
-        const t = new Date(c.created_at).getTime();
-        return t >= startDt && t < endDt;
-      })
-      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
-    return Math.max(0, total);
+    const st = getState();
+    const cardIds = new Set();
+    const cardDays = new Set();
+    st.day_card.forEach((c) => {
+      if (c.kid_id !== kidId || (c.status !== 'done' && c.status !== 'pending_review') || !c.date || !c.id) return;
+      const t = parseDateLocal(c.date).getTime();
+      if (t >= startDt && t < endDt) { cardIds.add(c.id); cardDays.add(c.date); }
+    });
+    // Count minimum-only days once, without double-counting a mission day.
+    const minDays = getMinimumDaysInWeek(kidId, startDt, endDt);
+    let minCount = 0;
+    minDays.forEach((day) => { if (!cardDays.has(day)) minCount += 1; });
+    return cardIds.size + minCount;
+  }
+
+  function getMinimumDaysInWeek(kidId, startDt, endDt) {
+    const days = new Set();
+    getState().coin.forEach((c) => {
+      if (c.kid_id !== kidId || c.kind !== 'minimum' || Number(c.delta) <= 0 || !c.ref_id) return;
+      if (getNetCoinsForRef(kidId, c.ref_id) <= 0) return;
+      const match = /^min_(\d{4}-\d{2}-\d{2})$/.exec(c.ref_id);
+      const day = match ? match[1] : formatDateLocal(new Date(c.created_at));
+      const t = parseDateLocal(day).getTime();
+      if (t >= startDt && t < endDt) days.add(day);
+    });
+    return days;
+  }
+
+  function getWeekCoins(kidId, weekStartStr) {
+    return getWeekMissionCount(kidId, weekStartStr);
   }
 
   function getHomeWeekTotal(homeId, weekStartStr) {
-    const start = weekStartStr || getWeekStartStr(new Date());
-    const startDt = parseDateLocal(start).getTime();
-    const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
-    const total = getState().coin
-      .filter((c) => {
-        if (c.home_id !== homeId || c.kind === 'spend') return false;
-        const t = new Date(c.created_at).getTime();
-        return t >= startDt && t < endDt;
-      })
-      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
-    return Math.max(0, total);
+    const kids = getHomeKids(homeId);
+    return kids.reduce((sum, k) => sum + getWeekMissionCount(k.id, weekStartStr), 0);
   }
 
   function getActiveDaysInWeek(kidId, weekStartStr) {
@@ -677,12 +740,17 @@
     const startDt = parseDateLocal(start).getTime();
     const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
     const days = new Set();
-    getState().coin.forEach((c) => {
-      if (c.kid_id !== kidId || Number(c.delta) <= 0) return;
-      if (c.kind !== 'block' && c.kind !== 'minimum') return;
-      const t = new Date(c.created_at).getTime();
-      if (t >= startDt && t < endDt) days.add(formatDateLocal(new Date(t)));
+    const st = getState();
+    st.day_card.forEach((c) => {
+      if (c.kid_id !== kidId) return;
+      if (c.status !== 'done' && c.status !== 'pending_review') return;
+      if (!c.date) return;
+      const t = parseDateLocal(c.date).getTime();
+      if (t >= startDt && t < endDt) days.add(c.date);
     });
+    // A block coin is issued when approved, potentially in another week.
+    // Use the dated card above, not the approval-time reward.
+    getMinimumDaysInWeek(kidId, startDt, endDt).forEach((day) => days.add(day));
     return days.size;
   }
 
@@ -850,10 +918,12 @@
   }
 
   function deleteReward(rewardId, homeId) {
-    const idx = state.reward.findIndex((r) => r.id === rewardId && r.home_id === homeId);
-    if (idx < 0) return false;
-    state.reward.splice(idx, 1);
-    saveLocalOnly();
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
+    if (!reward) return false;
+    reward.deleted = true;
+    reward.status = 'deleted';
+    reward.updated_at = new Date().toISOString();
+    save([{ table: 'reward', row: reward }], homeId);
     return true;
   }
 
@@ -1260,7 +1330,7 @@
     getSyncStatus, canSync,
     formatDateLocal, formatDateTimeShort, getWeekStartStr, getWeekRangeLabel,
     isSaturday, isSunday, ensureCurrentWeek, ensureTodayCards, getTodayCards: ensureTodayCards,
-    getCoinBalance, getTodayCoins, getWeekCoins, getHomeWeekTotal,
+    getCoinBalance, getTodayCoins, getWeekMissionCount, getWeekCoins, getHomeWeekTotal,
     getActiveDaysInWeek, getKidLevel, getTodayMinimumDone, getWeeklyRewardRequestCount,
     appendParentCoin, updateCard, completeCard, completeMinimum,
     setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
