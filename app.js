@@ -18,8 +18,10 @@
     { key: 'wed', label: '수' },
     { key: 'thu', label: '목' },
     { key: 'fri', label: '금' },
-    { key: 'sat', label: '토' }
+    { key: 'sat', label: '토' },
+    { key: 'sun', label: '일' }
   ];
+  let deferredInstallPrompt = null;
 
   let currentRoute = 'k0';
   let activeKidId = null;
@@ -49,7 +51,9 @@
   function formatDaysKorean(daysStr) {
     const set = new Set(String(daysStr || '').split(',').map((s) => s.trim()));
     const labels = DAY_LIST.filter((d) => set.has(d.key)).map((d) => d.label);
-    return labels.length === 6 ? '월~토' : (labels.join('·') || '요일 미선택');
+    if (labels.length === 7) return '매일';
+    if (labels.length === 6 && !set.has('sun')) return '월~토';
+    return labels.join('·') || '요일 미선택';
   }
 
   function copyTextSafe(text) {
@@ -411,7 +415,7 @@
           <span>${esc(kid.name)}</span>
         </button>
         <div class="topbar-meta">
-          <span class="topbar-sub tabular">${S.isSunday(new Date()) ? '일요일 · 쉬는 날' : `오늘 ${cards.length}장 · 남은 ${remainMins}분`}</span>
+          <span class="topbar-sub tabular">${(S.isSunday(new Date()) && cards.length === 0) ? '일요일 · 쉬는 날' : `오늘 ${cards.length}장 · 남은 ${remainMins}분`}</span>
         </div>
       `;
       right.innerHTML = renderCloudIcon(S.getSyncStatus(kid.home_id), true);
@@ -690,20 +694,19 @@
     const weekPct = Math.min(100, Math.round((weekTotal / weekGoal) * 100));
     const gaugeTitle = homeKids.length > 1 ? `${home.name} 가족 합산` : `${home.name} 이번 주 목표`;
 
-    if (S.isSunday(new Date())) {
+    const cards = S.ensureTodayCards(kid.id);
+    if (S.isSunday(new Date()) && cards.length === 0) {
       el.innerHTML = `
         <div class="panel sunday-card">
           <div style="font-size:3rem;margin-bottom:10px;">🌿</div>
           <h2 style="margin:0 0 8px;">일요일은 쉬는 날이야</h2>
-          <p class="muted" style="margin:0;">내일 월요일에 새 카드가 다시 깔려</p>
+          <p class="muted" style="margin:0;">내일 월요일에 새 카드가 다시 깔려 (부모 설정에서 일요일 미션 추가 가능)</p>
         </div>
         <div class="spacer"></div>
         ${renderHomeGoalGaugeHtml(gaugeTitle, weekTotal, weekGoal, weekPct, wk.reward_text)}
       `;
       return;
     }
-
-    const cards = S.ensureTodayCards(kid.id);
     const nextPlanned = cards.find((c) => c.status === 'planned' || c.status === 'running');
     const minDone = S.getTodayMinimumDone(kid.id);
     const myTodayCoins = S.getTodayCoins(kid.id);
@@ -2479,6 +2482,15 @@
             <input type="file" id="input-import-json" accept="application/json" style="display:none;" />
           </label>
           <div class="spacer"></div>
+          <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
+            <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.4.0</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+              <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
+              <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
+              <button type="button" class="btn btn-dark" id="btn-s1-install-pwa" style="display:${deferredInstallPrompt ? 'inline-flex' : 'none'};flex:1;min-width:140px;justify-content:center;">📲 홈 화면에 설치</button>
+            </div>
+          </div>
           <button type="button" class="btn btn-outline btn-full" id="btn-del-home" style="color:var(--danger);border-color:#FECACA;">이 기기에서 ${esc(home.name)} 삭제</button>
         </div>
       </div>
@@ -2566,6 +2578,17 @@
       reader.readAsText(file);
     });
 
+    const btnS1Install = document.getElementById('btn-s1-install-pwa');
+    if (btnS1Install) {
+      btnS1Install.addEventListener('click', async () => {
+        if (!deferredInstallPrompt) return;
+        deferredInstallPrompt.prompt();
+        try { await deferredInstallPrompt.userChoice; } catch (e) {}
+        deferredInstallPrompt = null;
+        btnS1Install.style.display = 'none';
+      });
+    }
+
     document.getElementById('btn-del-home').addEventListener('click', () => {
       openModal(`
         <div class="modal-emoji">⚠️</div>
@@ -2608,6 +2631,12 @@
 
   function init() {
     S.load();
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      const b = document.getElementById('btn-s1-install-pwa');
+      if (b) b.style.display = 'inline-flex';
+    });
     document.querySelectorAll('.nav-tab').forEach((tab) => {
       tab.addEventListener('click', () => navigate(tab.dataset.nav));
     });

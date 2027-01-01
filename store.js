@@ -606,7 +606,7 @@
     if (!kid) return [];
     const today = formatDateLocal(new Date());
     const dayKey = getDayKey(new Date());
-    if (dayKey === 'sun') return [];
+    // 일요일도 부모가 'sun' 요일에 미션을 배정한 경우에만 카드를 생성 (미배정 시 기존처럼 쉬는 날 유지)
 
     const existing = state.day_card.filter((c) => c.kid_id === kidId && c.date === today);
     if (existing.length > 0) return existing.sort((a, b) => (a.slot || 0) - (b.slot || 0));

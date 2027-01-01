@@ -1,4 +1,4 @@
-const CACHE_NAME = 'today-mission-v2.3.0';
+const CACHE_NAME = 'today-mission-v2.4.0';
 const CORE_ASSETS = [
   './',
   './index.html',
