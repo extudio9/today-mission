@@ -74,6 +74,80 @@
     ta.remove();
   }
 
+  function getConfirmMode(hp) {
+    if (hp && hp.confirmMode) return hp.confirmMode;
+    if (hp && hp.requireParentConfirm === false) return 'off';
+    return 'trust_hybrid';
+  }
+
+  function formatFocusDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m === 0) return `${r}초`;
+    return r > 0 ? `${m}분 ${r}초` : `${m}분`;
+  }
+
+  function shareParentReviewNotice(kid, card) {
+    const targetMin = Number(card.minutes) || 15;
+    const focusStr = formatFocusDuration(card.elapsed_sec || 0);
+    const text = `[오늘의 미션] ${kid.name}이(가) "${card.title}" 미션을 ${focusStr}(목표 ${targetMin}분) 진행하고 부모님 확인을 요청했어요!\n👉 https://extudio9.github.io/today-mission/`;
+    if (navigator.share) {
+      navigator.share({ title: '오늘의 미션 완료 확인 요청', text }).catch(() => {
+        copyTextSafe(text);
+        showToast('알림 문구를 복사했어요! 카톡/문자에 붙여넣어 보내세요');
+      });
+    } else {
+      copyTextSafe(text);
+      showToast('알림 문구를 복사했어요! 카톡/문자에 붙여넣어 보내세요');
+    }
+  }
+
+  function openSpotParentApproveModal(home, kid, card) {
+    const hp = S.getHomePref(home.id);
+    const targetSec = Math.max(60, (Number(card.minutes) || 15) * 60);
+    const elapsed = Number(card.elapsed_sec) || 0;
+    const pct = Math.min(100, Math.round((elapsed / targetSec) * 100));
+    const isShort = pct < 50;
+    openModal(`
+      <div style="text-align:center;">
+        <div style="font-size:2.2rem;margin-bottom:6px;">🔐</div>
+        <h2 style="margin:0 0 6px;font-size:1.15rem;">부모님 바로 확인</h2>
+        <p class="muted" style="margin:0 0 12px;font-size:0.88rem;">
+          <strong>${esc(card.title)}</strong><br/>
+          실제 집중: <strong style="color:${isShort ? 'var(--danger)' : 'var(--ok)'};">${esc(formatFocusDuration(elapsed))}</strong> / 목표 ${card.minutes}분 (${pct}%)
+          ${isShort ? '<br/><span style="color:var(--danger);font-weight:700;">⚠️ 목표 시간보다 일찍 끝냈어요</span>' : ''}
+        </p>
+        <div class="field" style="text-align:left;margin-bottom:12px;">
+          <label>부모 PIN (4자리)</label>
+          <input class="input" id="spot-pin-input" type="password" inputmode="numeric" maxlength="6" placeholder="PIN 입력 (기본 ${esc(hp.pin || '1234')})" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+          <button type="button" class="btn btn-outline" id="spot-reject">↩️ 다시 하기</button>
+          <button type="button" class="btn btn-ok" id="spot-approve">✅ 확인 · +${card.coin_value}코인</button>
+        </div>
+        <button type="button" class="btn btn-outline btn-full" id="spot-cancel">닫기</button>
+      </div>
+    `);
+    const pinInput = document.getElementById('spot-pin-input');
+    const expectedPin = String(hp.pin || '1234');
+    document.getElementById('spot-cancel').addEventListener('click', closeModal);
+    document.getElementById('spot-approve').addEventListener('click', () => {
+      if (pinInput.value.trim() !== expectedPin) { showToast('부모 PIN이 맞지 않아요'); pinInput.focus(); return; }
+      closeModal();
+      const res = S.approveCardReview(card.id);
+      if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '부모님 확인 완료!');
+      else renderK1();
+    });
+    document.getElementById('spot-reject').addEventListener('click', () => {
+      if (pinInput.value.trim() !== expectedPin) { showToast('부모 PIN이 맞지 않아요'); pinInput.focus(); return; }
+      closeModal();
+      S.rejectCardReview(card.id);
+      showToast('미션을 다시 도전할 수 있게 돌려놓았어요');
+      renderK1();
+    });
+  }
+
   // Web Audio API 부드러운 타이머 완료 차임벨 (외부 오디오 파일 불필요)
   function playTimerDoneChime() {
     try {
@@ -715,6 +789,7 @@
       const flipped = card.flipped || card.status !== 'planned';
       const statusText =
         card.status === 'done' ? '끝남' :
+        card.status === 'pending_review' ? `부모 확인 대기 ⏳ (${formatFocusDuration(card.elapsed_sec || 0)})` :
         card.status === 'running' ? '진행 중' :
         card.status === 'skipped' ? '오늘은 여기까지' :
         `${card.minutes}분 · 코인 ${card.coin_value}`;
@@ -735,9 +810,14 @@
               <div>
                 ${card.status === 'done'
                   ? `<span style="font-size:1.6rem;">✅</span>`
-                  : card.status === 'skipped'
-                    ? `<span class="muted">다음에</span>`
-                    : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속' : '카드 뽑기'}</button>`
+                  : card.status === 'pending_review'
+                    ? `<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">
+                         <button type="button" class="btn btn-ok btn-sm" data-action="spot-approve" data-card-id="${esc(card.id)}">🔐 부모 확인</button>
+                         <button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:0.75rem;" data-action="notify-parent" data-card-id="${esc(card.id)}">📲 알림 보내기</button>
+                       </div>`
+                    : card.status === 'skipped'
+                      ? `<span class="muted">다음에</span>`
+                      : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속' : '카드 뽑기'}</button>`
                 }
               </div>
             </div>
@@ -762,7 +842,19 @@
       </div>
     `;
 
+    const praiseRecent = kid.praise_msg && (!kid.praise_at || (Date.now() - new Date(kid.praise_at).getTime() < 3 * 86400000));
+    const praiseHtml = praiseRecent ? `
+      <div style="margin-bottom:12px;padding:12px 16px;border-radius:18px;background:linear-gradient(135deg,#FEF3C7,#FFFBEB);border:1.5px solid #FCD34D;display:flex;align-items:center;gap:10px;box-shadow:0 4px 12px rgba(245,158,11,0.12);">
+        <span style="font-size:1.4rem;">💌</span>
+        <div style="flex:1;">
+          <div style="font-size:0.74rem;font-weight:800;color:#B45309;">부모님의 응원 한마디</div>
+          <div style="font-size:0.94rem;font-weight:800;color:#78350F;margin-top:2px;">${esc(kid.praise_msg)}</div>
+        </div>
+      </div>
+    ` : '';
+
     el.innerHTML = `
+      ${praiseHtml}
       ${stampBarHtml}
       <div class="kid-layout">
         <div>
@@ -806,6 +898,18 @@
     });
     el.querySelectorAll('[data-action="start"]').forEach((btn) => {
       btn.addEventListener('click', () => startCardTimer(btn.dataset.cardId));
+    });
+    el.querySelectorAll('[data-action="spot-approve"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const c = S.getState().day_card.find((x) => x.id === btn.dataset.cardId);
+        if (c) openSpotParentApproveModal(home, kid, c);
+      });
+    });
+    el.querySelectorAll('[data-action="notify-parent"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const c = S.getState().day_card.find((x) => x.id === btn.dataset.cardId);
+        if (c) shareParentReviewNotice(kid, c);
+      });
     });
     const quickDraw = document.getElementById('btn-quick-draw');
     if (quickDraw && nextPlanned) {
@@ -1007,10 +1111,40 @@
     if (!isPaused) requestWakeLock();
     timerInterval = setInterval(tick, 500);
 
-    function finishCardNow() {
+    function finishCardNow(elapsedSec, forceReview) {
       clearTimerLoop();
-      const res = S.completeCard(card.id);
-      if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '다 했어');
+      const home = S.getHome(kid.home_id);
+      const mode = getConfirmMode(hp);
+      const targetSec = Math.max(60, (Number(card.minutes) || 15) * 60);
+      const pct = Math.min(100, Math.round((elapsedSec / targetSec) * 100));
+      const needsReview = forceReview || mode === 'always' || (mode === 'trust_hybrid' && pct < 70);
+
+      if (needsReview) {
+        const submitted = S.submitCardForReview(card.id, elapsedSec);
+        if (!submitted) return navigate('k1');
+        openModal(`
+          <div style="text-align:center;">
+            <div style="font-size:2.5rem;margin-bottom:6px;">⏳</div>
+            <h2 style="margin:0 0 6px;font-size:1.2rem;">부모님 확인 요청 완료!</h2>
+            <p class="muted" style="margin:0 0 14px;font-size:0.9rem;">
+              <strong>${esc(card.title)}</strong><br/>
+              실제 집중 시간: <strong>${esc(formatFocusDuration(elapsedSec))}</strong> (${pct}%)<br/>
+              부모님이 확인하면 <strong>+${card.coin_value}코인</strong>이 적립돼요!
+            </p>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <button type="button" class="btn btn-primary btn-full" id="rev-notify">📲 부모님께 완료 알림 보내기 (카톡·문자)</button>
+              <button type="button" class="btn btn-ok btn-full" id="rev-spot">🔐 부모님이 지금 바로 확인하기</button>
+              <button type="button" class="btn btn-outline btn-full" id="rev-home">홈으로 돌아가기</button>
+            </div>
+          </div>
+        `);
+        document.getElementById('rev-notify').addEventListener('click', () => shareParentReviewNotice(kid, submitted));
+        document.getElementById('rev-spot').addEventListener('click', () => { closeModal(); openSpotParentApproveModal(home, kid, submitted); });
+        document.getElementById('rev-home').addEventListener('click', () => { closeModal(); navigate('k1'); });
+        return;
+      }
+      const res = S.completeCard(card.id, elapsedSec);
+      if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '스스로 해냈어! 👍');
       else navigate('k1');
     }
 
@@ -1019,24 +1153,34 @@
       const targetSec = Math.max(60, (Number(latest.minutes) || 15) * 60);
       const remMs = getCardRemainingMs(latest);
       const elapsedSec = Math.max(0, Math.floor((targetSec * 1000 - remMs) / 1000));
-      const minGuardSec = Math.min(60, Math.floor(targetSec * 0.25));
-      if (hp.confirmEarlyDone !== false && elapsedSec < minGuardSec) {
+      const pct = Math.min(100, Math.round((elapsedSec / targetSec) * 100));
+      const mode = getConfirmMode(hp);
+      const isEarlyTrust = mode === 'trust_hybrid' && pct < 70;
+      const isEarlyOther = mode !== 'trust_hybrid' && hp.confirmEarlyDone !== false && pct < 50;
+
+      if (isEarlyTrust || isEarlyOther) {
+        const remainStr = formatFocusDuration(Math.max(0, targetSec - elapsedSec));
         openModal(`
           <div style="text-align:center;">
             <div style="font-size:2.4rem;margin-bottom:6px;">⏱️</div>
             <h2 style="margin:0 0 8px;font-size:1.2rem;">벌써 다 했어?</h2>
-            <p class="muted" style="margin:0 0 18px;">아직 <strong>${elapsedSec}초</strong>밖에 안 지났어요!<br/>정말 집중해서 끝냈나요?</p>
+            <p class="muted" style="margin:0 0 18px;">
+              지금까지 <strong>${esc(formatFocusDuration(elapsedSec))}</strong>(${pct}%) 집중했고, <strong>${esc(remainStr)}</strong> 남았어요.<br/>
+              ${isEarlyTrust
+                ? '목표 시간의 70% 이상 채우면 바로 완료돼요.<br/>정말 다 끝냈다면 부모님께 자랑하고 확인을 받아볼까요?'
+                : '실제 집중 시간이 부모님 화면에 그대로 기록됩니다.'}
+            </p>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-              <button type="button" class="btn btn-outline" id="early-keep">계속 할래요</button>
-              <button type="button" class="btn btn-primary" id="early-ok">네, 다 했어요!</button>
+              <button type="button" class="btn btn-outline" id="early-keep">계속 집중할래요</button>
+              <button type="button" class="btn btn-primary" id="early-ok">${(isEarlyTrust || mode === 'always') ? '부모님께 확인 요청' : '네, 다 했어요!'}</button>
             </div>
           </div>
         `);
         document.getElementById('early-keep').addEventListener('click', () => { closeModal(); requestWakeLock(); });
-        document.getElementById('early-ok').addEventListener('click', () => { closeModal(); finishCardNow(); });
+        document.getElementById('early-ok').addEventListener('click', () => { closeModal(); finishCardNow(elapsedSec, isEarlyTrust); });
         return;
       }
-      finishCardNow();
+      finishCardNow(elapsedSec, false);
     });
 
     document.getElementById('btn-timer-pause').addEventListener('click', () => {
@@ -1318,8 +1462,13 @@
     } else if (d.type === 'TM_COIN_DELTA' && activeKidId) {
       const kid = S.getKid(activeKidId);
       if (!kid) return;
-      const delta = Number(d.delta || 0);
+      const delta = Math.trunc(Number(d.delta || 0));
       if (!delta) return;
+      if (delta < 0 && S.getCoinBalance(kid.id) + delta < 0) {
+        showToast('보유 코인이 부족해요');
+        postKidToAvatarFrame();
+        return;
+      }
       S.appendParentCoin(kid.home_id, kid.id, delta < 0 ? 'cancel' : 'bonus', delta, d.note || '아바타 비밀기지');
       renderTopbar();
       postKidToAvatarFrame();
@@ -1546,7 +1695,39 @@
     const homeTotal = S.getHomeWeekTotal(home.id, wk.week_id);
     const homeGoal = Math.max(1, Number(wk.goal) || 15);
     const homePct = Math.min(100, Math.round((homeTotal / homeGoal) * 100));
+    const hp = S.getHomePref(home.id);
     const pendingRewards = S.getState().reward.filter((r) => r.home_id === home.id && r.status === 'requested').length;
+    const pendingReviews = S.getState().day_card.filter((c) => c.home_id === home.id && c.status === 'pending_review');
+    const pendingReviewsHtml = pendingReviews.length === 0 ? '' : `
+      <div class="panel" style="margin-bottom:14px;border:2px solid #F59E0B;background:#FFFBEB;">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+          <h3 style="margin:0;font-size:1.05rem;color:#92400E;">🔔 부모 확인 대기 미션 (${pendingReviews.length}건)</h3>
+          <span class="badge warn">실제 집중 시간 검토</span>
+        </div>
+        ${pendingReviews.map((c) => {
+          const ck = S.getKid(c.kid_id);
+          const targetSec = Math.max(60, (Number(c.minutes) || 15) * 60);
+          const elapsed = Number(c.elapsed_sec) || 0;
+          const pct = Math.min(100, Math.round((elapsed / targetSec) * 100));
+          const shortWarn = pct < 50;
+          return `
+            <div class="mission-edit-item" style="background:#FFFFFF;border-radius:12px;padding:10px 12px;margin-bottom:8px;border:1px solid ${shortWarn ? '#FCA5A5' : '#FDE68A'};">
+              <div>
+                <div style="font-weight:800;font-size:0.93rem;">${ck ? `${esc(ck.avatar)} ${esc(ck.name)}` : '자녀'} · ${esc(c.title)}</div>
+                <div class="muted" style="font-size:0.82rem;">
+                  실제 집중 <strong style="color:${shortWarn ? 'var(--danger)' : 'var(--ok)'};">${esc(formatFocusDuration(elapsed))}</strong> / 목표 ${c.minutes}분 (${pct}%)
+                  ${shortWarn ? ' · <strong style="color:var(--danger);">⚠️ 조기 완료</strong>' : ' · 정상 집중'}
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;">
+                <button type="button" class="btn btn-ok btn-sm" data-rev-approve="${esc(c.id)}">✅ 확인 (+${c.coin_value})</button>
+                <button type="button" class="btn btn-outline btn-sm" data-rev-reject="${esc(c.id)}">↩️ 다시</button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
 
     let detailBlock = '';
     if (kids.length === 1) {
@@ -1604,6 +1785,7 @@
 
     el.innerHTML = `
       ${renderParentTabs('p1')}
+      ${pendingReviewsHtml}
       <div class="parent-grid parent-grid-2">
         <div class="panel">
           <div class="gauge-head">
@@ -1619,12 +1801,36 @@
           <button type="button" class="btn btn-dark btn-full" id="btn-p1-review">토요일 리뷰 시작 (30분)</button>
           <button type="button" class="btn btn-outline btn-full" id="btn-p1-market">우리 집 마켓 승인 ${pendingRewards}건</button>
           <button type="button" class="btn btn-outline btn-full" id="btn-p1-p2">자녀 추가 · 미션 · 친구 관리</button>
+          <div style="padding:9px 12px;border-radius:12px;background:#F8FAFC;border:1px solid #E2E8F0;">
+            <div style="font-size:0.78rem;font-weight:800;color:#475569;margin-bottom:5px;">🤝 미션 완료 확인 방식</div>
+            <select class="select" id="sel-confirm-mode" style="padding:7px 10px;font-size:0.83rem;">
+              <option value="trust_hybrid" ${getConfirmMode(hp) === 'trust_hybrid' ? 'selected' : ''}>🤝 신뢰 우선 (70%↑ 즉시 완료 · 조기 완료만 확인)</option>
+              <option value="always" ${getConfirmMode(hp) === 'always' ? 'selected' : ''}>🛡️ 항상 부모 확인 후 코인 지급</option>
+              <option value="off" ${getConfirmMode(hp) === 'off' ? 'selected' : ''}>🌱 완전 자율 (즉시 완료 · 집중 시간만 기록)</option>
+            </select>
+          </div>
         </div>
       </div>
       ${kids.length > 1 ? detailBlock : ''}
 
       <div class="spacer"></div>
       <div class="panel" id="p1-progress-panel"></div>
+
+      <div class="spacer"></div>
+      <div class="panel">
+        <h3 style="margin:0 0 8px;font-size:1.05rem;">💌 아이 홈에 한 줄 칭찬 보내기</h3>
+        <p class="muted" style="margin:0 0 10px;font-size:0.85rem;">응원 메시지를 보내면 아이 홈 화면 상단에 반짝이는 배너로 떠요</p>
+        <div class="row-inline" style="margin-bottom:8px;">
+          <select class="select" id="praise-kid" style="max-width:150px;">${kids.map((k) => `<option value="${esc(k.id)}">${esc(k.avatar)} ${esc(k.name)}</option>`).join('')}</select>
+          <input class="input" id="praise-input" placeholder="예: 스스로 끝까지 집중해서 정말 멋져! 👍" />
+          <button type="button" class="btn btn-primary btn-sm" id="btn-send-praise">보내기</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          <button type="button" class="btn btn-outline btn-sm praise-quick" data-msg="오늘 스스로 시작해서 정말 멋졌어! 👍">👍 스스로 멋졌어</button>
+          <button type="button" class="btn btn-outline btn-sm praise-quick" data-msg="끝까지 집중한 네가 최고야! ✨">✨ 끝까지 집중 최고</button>
+          <button type="button" class="btn btn-outline btn-sm praise-quick" data-msg="약속을 지켜줘서 고마워, 사랑해! 💛">💛 약속 지켜줘서 고마워</button>
+        </div>
+      </div>
 
       <div class="spacer"></div>
       <div class="parent-grid parent-grid-2">
@@ -1655,6 +1861,42 @@
     `;
 
     bindParentTabs(el);
+    document.getElementById('sel-confirm-mode').addEventListener('change', (e) => {
+      const m = e.target.value;
+      S.updateHomePref(home.id, { confirmMode: m, requireParentConfirm: m !== 'off' });
+      const msg = m === 'trust_hybrid'
+        ? '신뢰 우선 모드: 70% 이상 집중하면 즉시 완료돼요!'
+        : (m === 'always' ? '항상 부모 확인 모드로 변경했어요' : '완전 자율 모드로 변경했어요');
+      showToast(msg);
+    });
+    el.querySelectorAll('[data-rev-approve]').forEach((b) => {
+      b.addEventListener('click', () => {
+        S.approveCardReview(b.dataset.revApprove);
+        showToast('미션 완료를 확인하고 코인을 지급했어요! 🎉');
+        renderP1();
+      });
+    });
+    el.querySelectorAll('[data-rev-reject]').forEach((b) => {
+      b.addEventListener('click', () => {
+        S.rejectCardReview(b.dataset.revReject);
+        showToast('아이가 다시 도전할 수 있게 돌려놓았어요');
+        renderP1();
+      });
+    });
+    el.querySelectorAll('.praise-quick').forEach((b) => {
+      b.addEventListener('click', () => {
+        const inp = document.getElementById('praise-input');
+        if (inp) inp.value = b.dataset.msg || '';
+      });
+    });
+    document.getElementById('btn-send-praise').addEventListener('click', () => {
+      const targetId = document.getElementById('praise-kid').value;
+      const msg = document.getElementById('praise-input').value.trim();
+      if (!msg) return showToast('칭찬 한마디를 입력해 주세요');
+      S.setKidPraise(targetId, msg);
+      document.getElementById('praise-input').value = '';
+      showToast('아이 홈 화면에 응원 배너를 보냈어요! 💌');
+    });
     document.getElementById('btn-p1-review').addEventListener('click', () => navigate('p4'));
     document.getElementById('btn-p1-market').addEventListener('click', () => navigate('p3'));
     document.getElementById('btn-p1-p2').addEventListener('click', () => navigate('p2'));
@@ -1670,6 +1912,7 @@
     document.getElementById('btn-adj-cancel').addEventListener('click', () => {
       const targetKid = document.getElementById('adj-kid').value;
       const note = document.getElementById('adj-note').value.trim();
+      if (S.getCoinBalance(targetKid) <= 0) { showToast('현재 코인이 0이라 더 차감할 수 없어요'); return; }
       S.appendParentCoin(home.id, targetKid, 'cancel', -1, note || '실수 취소 보정');
       showToast('-1 취소 행을 추가했어요');
       renderP1();
@@ -2269,7 +2512,11 @@
             <div style="font-weight:800;">${esc(r.name)} <span class="badge">${esc(targetLbl)}</span></div>
             <div class="muted tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> ${r.price}코인 · 상태: ${esc(r.status)}</div>
           </div>
-          ${r.status === 'approved' ? `<button type="button" class="btn btn-outline btn-sm" data-reset-r="${esc(r.id)}">다시 열기</button>` : ''}
+          <div style="display:flex;gap:5px;flex-shrink:0;">
+            ${r.status === 'approved' ? `<button type="button" class="btn btn-outline btn-sm" data-reset-r="${esc(r.id)}">다시 열기</button>` : ''}
+            <button type="button" class="btn btn-outline btn-sm" data-edit-r="${esc(r.id)}">✏️</button>
+            <button type="button" class="btn btn-outline btn-sm" style="color:var(--danger);" data-del-r="${esc(r.id)}">🗑️</button>
+          </div>
         </div>
       `;
     }).join('');
@@ -2314,13 +2561,69 @@
       showToast(e.target.checked ? '우리 집 마켓 임시 열림을 켰어요' : '토요일에만 열리도록 돌아왔어요');
     });
     el.querySelectorAll('[data-approve]').forEach((b) => {
-      b.addEventListener('click', () => { S.approveReward(b.dataset.approve, home.id); showToast('승인하고 코인 사용(spend) 행을 기록했어요'); renderP3(); });
+      b.addEventListener('click', () => { const res = S.approveReward(b.dataset.approve, home.id); if (res && res.ok === false) { showToast(res.reason || '코인이 부족해요'); return; } showToast('승인하고 코인 사용(spend) 행을 기록했어요'); renderP3(); });
     });
     el.querySelectorAll('[data-hold]').forEach((b) => {
       b.addEventListener('click', () => { S.holdReward(b.dataset.hold, home.id); showToast('보류하고 다시 열린 상태로 돌렸어요'); renderP3(); });
     });
     el.querySelectorAll('[data-reset-r]').forEach((b) => {
       b.addEventListener('click', () => { S.resetRewardForNextWeek(b.dataset.resetR, home.id); showToast('다음 주 마켓에 다시 열었어요'); renderP3(); });
+    });
+    el.querySelectorAll('[data-edit-r]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const rw = st.reward.find((x) => x.id === b.dataset.editR && x.home_id === home.id);
+        if (!rw) return;
+        openModal(`
+          <h3 style="margin:0 0 12px;">보상 항목 수정</h3>
+          <div class="field"><label>물건 이름</label><input class="input" id="er-name" value="${esc(rw.name)}" /></div>
+          <div class="row-inline">
+            <div class="field"><label>가격(코인)</label><input class="input" id="er-price" type="number" min="1" max="100" value="${rw.price}" /></div>
+            <div class="field">
+              <label>대상 자녀</label>
+              <select class="select" id="er-target">
+                <option value="all" ${(!rw.target_kid_id || rw.target_kid_id === 'all') ? 'selected' : ''}>${esc(home.name)} 모두</option>
+                ${kids.map((k) => `<option value="${esc(k.id)}" ${rw.target_kid_id === k.id ? 'selected' : ''}>${esc(k.name)} 전용</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
+            <button type="button" class="btn btn-outline" id="er-cancel">취소</button>
+            <button type="button" class="btn btn-primary" id="er-save">저장</button>
+          </div>
+        `);
+        document.getElementById('er-cancel').addEventListener('click', closeModal);
+        document.getElementById('er-save').addEventListener('click', () => {
+          S.updateReward(rw.id, home.id, {
+            name: document.getElementById('er-name').value.trim(),
+            price: Number(document.getElementById('er-price').value) || rw.price,
+            target_kid_id: document.getElementById('er-target').value
+          });
+          closeModal();
+          showToast('보상 항목을 수정했어요');
+          renderP3();
+        });
+      });
+    });
+    el.querySelectorAll('[data-del-r]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const rw = st.reward.find((x) => x.id === b.dataset.delR && x.home_id === home.id);
+        if (!rw) return;
+        openModal(`
+          <div class="modal-emoji">🗑️</div>
+          <h3 style="margin:0 0 8px;">"${esc(rw.name)}" 보상을 삭제할까요?</h3>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px;">
+            <button type="button" class="btn btn-outline" id="dr-cancel">취소</button>
+            <button type="button" class="btn btn-dark" style="background:var(--danger);" id="dr-ok">삭제</button>
+          </div>
+        `);
+        document.getElementById('dr-cancel').addEventListener('click', closeModal);
+        document.getElementById('dr-ok').addEventListener('click', () => {
+          S.deleteReward(rw.id, home.id);
+          closeModal();
+          showToast('보상 항목을 삭제했어요');
+          renderP3();
+        });
+      });
     });
     document.getElementById('btn-add-reward').addEventListener('click', () => {
       const name = document.getElementById('r-new-name').value.trim();
@@ -2484,7 +2787,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.4.0</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.5.1</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -2680,6 +2983,16 @@
     }
 
     render();
+
+    window.addEventListener('beforeunload', (e) => {
+      if (currentRoute === 'k2' && activeCardId) {
+        const c = S.getState().day_card.find((x) => x.id === activeCardId);
+        if (c && c.status === 'running' && !c.paused_at) {
+          e.preventDefault();
+          e.returnValue = '';
+        }
+      }
+    });
 
     window.addEventListener('online', () => {
       const kid = activeKidId ? S.getKid(activeKidId) : null;

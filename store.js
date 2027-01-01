@@ -232,6 +232,7 @@
 
     state.home.forEach((h) => ensureCurrentWeek(h.id));
     saveLocalOnly();
+    healNegativeCoinBalances();
     return state;
   }
 
@@ -716,18 +717,54 @@
     }).length;
   }
 
-  // 부모 코인 보정 (append-only: bonus +1 또는 cancel -1)
+  function clampNegativeDelta(kidId, rawDelta) {
+    const d = Math.trunc(Number(rawDelta) || 0);
+    if (d >= 0) return d;
+    const cur = getCoinBalance(kidId);
+    if (cur <= 0) return 0;
+    return -Math.min(cur, Math.abs(d));
+  }
+
+  function healNegativeCoinBalances() {
+    if (!state || !Array.isArray(state.kid)) return false;
+    let healed = false;
+    state.kid.forEach((kid) => {
+      const bal = getCoinBalance(kid.id);
+      if (bal < 0) {
+        const hp = getHomePref(kid.home_id);
+        const row = {
+          id: uid('coin'),
+          home_id: kid.home_id,
+          kid_id: kid.id,
+          created_at: new Date().toISOString(),
+          kind: 'bonus',
+          delta: Math.abs(bal),
+          ref_id: 'negative_balance_heal',
+          note: `음수 코인 자동 보정 (${bal}→0)`,
+          device: hp.deviceName || '우리 집 기기'
+        };
+        state.coin.push(row);
+        save([{ table: 'coin', row }], kid.home_id);
+        healed = true;
+      }
+    });
+    return healed;
+  }
+
+  // 부모 코인 보정 (append-only: bonus +1 또는 cancel -1, 잔액 0 미만 차단)
   function appendParentCoin(homeId, kidId, kind, delta, note) {
+    const safeDelta = clampNegativeDelta(kidId, delta);
+    if (!safeDelta) return null;
     const hp = getHomePref(homeId);
     const row = {
       id: uid('coin'),
       home_id: homeId,
       kid_id: kidId,
       created_at: new Date().toISOString(),
-      kind: kind === 'cancel' ? 'cancel' : 'bonus',
-      delta: Number(delta),
+      kind: safeDelta < 0 ? 'cancel' : (kind === 'cancel' ? 'cancel' : 'bonus'),
+      delta: safeDelta,
       ref_id: 'parent_adjust',
-      note: (note || (kind === 'cancel' ? '부모 취소 보정' : '부모 보너스')).trim(),
+      note: (note || (safeDelta < 0 ? '부모 취소 보정' : '부모 보너스')).trim(),
       device: hp.deviceName || '부모 기기'
     };
     state.coin.push(row);
@@ -750,15 +787,16 @@
   }
 
   function appendOffsetCoinRow(homeId, kidId, refId, delta, note) {
-    if (!delta) return null;
+    const safeDelta = clampNegativeDelta(kidId, delta);
+    if (!safeDelta) return null;
     const hp = getHomePref(homeId);
     const row = {
       id: uid('coin'),
       home_id: homeId,
       kid_id: kidId,
       created_at: new Date().toISOString(),
-      kind: 'cancel',
-      delta: Math.trunc(Number(delta)),
+      kind: safeDelta < 0 ? 'cancel' : 'bonus',
+      delta: safeDelta,
       ref_id: refId || 'parent_reset',
       note: (note || '부모 초기화 보정').trim(),
       device: hp.deviceName || '부모 기기'
@@ -767,11 +805,77 @@
     return row;
   }
 
-  function completeCard(cardId) {
+  function submitCardForReview(cardId, elapsedSec) {
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card || card.status === 'done') return null;
+    const nowIso = new Date().toISOString();
+    card.status = 'pending_review';
+    card.flipped = true;
+    card.ended_at = nowIso;
+    card.paused_at = '';
+    card.elapsed_sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
+    card.updated_at = nowIso;
+    save([{ table: 'day_card', row: card }], card.home_id);
+    return card;
+  }
+
+  function approveCardReview(cardId) {
+    return completeCard(cardId);
+  }
+
+  function rejectCardReview(cardId) {
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card) return null;
+    const nowIso = new Date().toISOString();
+    card.status = 'planned';
+    card.flipped = false;
+    card.started_at = '';
+    card.ended_at = '';
+    card.paused_at = '';
+    card.elapsed_sec = 0;
+    card.updated_at = nowIso;
+    save([{ table: 'day_card', row: card }], card.home_id);
+    return card;
+  }
+
+  function updateReward(rewardId, homeId, patch) {
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
+    if (!reward) return null;
+    if (patch.name !== undefined) reward.name = String(patch.name).trim() || reward.name;
+    if (patch.price !== undefined) reward.price = Math.max(1, Math.round(Number(patch.price) || 1));
+    if (patch.target_kid_id !== undefined) reward.target_kid_id = patch.target_kid_id || 'all';
+    reward.updated_at = new Date().toISOString();
+    save([{ table: 'reward', row: reward }], homeId);
+    return reward;
+  }
+
+  function deleteReward(rewardId, homeId) {
+    const idx = state.reward.findIndex((r) => r.id === rewardId && r.home_id === homeId);
+    if (idx < 0) return false;
+    state.reward.splice(idx, 1);
+    saveLocalOnly();
+    return true;
+  }
+
+  function setKidPraise(kidId, message) {
+    const kid = getKid(kidId);
+    if (!kid) return null;
+    const nowIso = new Date().toISOString();
+    kid.praise_msg = String(message || '').trim();
+    kid.praise_at = kid.praise_msg ? nowIso : '';
+    kid.updated_at = nowIso;
+    save([{ table: 'kid', row: kid }], kid.home_id);
+    return kid;
+  }
+
+  function completeCard(cardId, elapsedSec) {
     const card = state.day_card.find((c) => c.id === cardId);
     if (!card || card.status === 'done') return null;
     const nowIso = new Date().toISOString();
     card.status = 'done'; card.flipped = true; card.ended_at = nowIso; card.paused_at = ''; card.updated_at = nowIso;
+    if (elapsedSec !== undefined && elapsedSec !== null) {
+      card.elapsed_sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
+    }
     const hp = getHomePref(card.home_id);
     const netForCard = getNetCoinsForRef(card.kid_id, card.id);
     if (netForCard <= 0) {
@@ -826,19 +930,24 @@
 
   function approveReward(rewardId, homeId) {
     const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
-    if (!reward || reward.status !== 'requested') return null;
+    if (!reward || reward.status !== 'requested') return { ok: false, reason: '승인 대기 중인 보상이 아니에요.' };
+    const price = Math.abs(Number(reward.price) || 0);
+    const curBal = getCoinBalance(reward.requested_by);
+    if (curBal < price) {
+      return { ok: false, reason: `현재 보유 코인(${curBal})이 가격(${price})보다 부족해 승인할 수 없어요.` };
+    }
     const nowIso = new Date().toISOString();
     reward.status = 'approved'; reward.approved_at = nowIso; reward.updated_at = nowIso;
     const hp = getHomePref(homeId);
     const spendCoin = {
       id: `coin_spend_${reward.id}_${Date.now().toString(36)}`,
       home_id: homeId, kid_id: reward.requested_by, created_at: nowIso,
-      kind: 'spend', delta: -Math.abs(Number(reward.price) || 0),
+      kind: 'spend', delta: -price,
       ref_id: reward.id, note: `마켓: ${reward.name}`, device: hp.deviceName || '부모 기기'
     };
     state.coin.push(spendCoin);
     save([{ table: 'reward', row: reward }, { table: 'coin', row: spendCoin }], homeId);
-    return reward;
+    return { ok: true, reward };
   }
 
   function holdReward(rewardId, homeId) {
@@ -1157,6 +1266,6 @@
     setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
     parseAvatarState, saveKidAvatarState, getKidStreak, getKidWeekStamps, hasDemoHomes, hasRealHomes, removeDemoHomes,
     requestReward, approveReward, holdReward, resetRewardForNextWeek,
-    exportBackupJson, importBackupJson, uid
+    submitCardForReview, approveCardReview, rejectCardReview, updateReward, deleteReward, setKidPraise, exportBackupJson, importBackupJson, healNegativeCoinBalances, uid
   };
 })(window);
