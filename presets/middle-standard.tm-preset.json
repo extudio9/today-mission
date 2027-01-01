@@ -1,0 +1,70 @@
+{
+  "format": "today-mission/reward-preset",
+  "schemaVersion": 1,
+  "presetVersion": "1.1.0",
+  "presetId": "middle-standard",
+  "displayName": "중학생 · 균형형 (주 5일 · 9C/일)",
+  "settings": {
+    "schedule": {
+      "days": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "recognizedDaysGoal": 4,
+      "requiredMissionsPerDay": 2,
+      "allowRescheduleWithinWeek": false
+    },
+    "missions": [
+      {
+        "templateKey": "mid_core_20",
+        "title": "교과 핵심 복습 20분",
+        "minutes": 20,
+        "coins": 3,
+        "required": true,
+        "completionPolicy": "inherit"
+      },
+      {
+        "templateKey": "mid_wrong_15",
+        "title": "오답 1~3개 설명 10~15분",
+        "minutes": 15,
+        "coins": 2,
+        "required": true,
+        "completionPolicy": "inherit"
+      },
+      {
+        "templateKey": "mid_self_15",
+        "title": "자기선택 과목·독서 15분",
+        "minutes": 15,
+        "coins": 4,
+        "required": false,
+        "completionPolicy": "inherit"
+      }
+    ],
+    "budget": {
+      "dailyPlannedCap": 9,
+      "weeklyPlannedCap": 45,
+      "moneyBudgetKRW": 0
+    },
+    "rewardPlan": {
+      "catalogRef": "season90-v1",
+      "durationDays": 91,
+      "allowAfterEnd": true,
+      "familyChoiceEnabled": false,
+      "familyChoices": [
+        "가족 영화 고르기",
+        "보드게임 고르기",
+        "산책길 고르기",
+        "주말 요리 메뉴 고르기",
+        "20분 함께 만들기"
+      ]
+    },
+    "parentReport": {
+      "cadence": "weekly",
+      "reminders": "exceptionsOnly",
+      "approvalDefault": "inherit"
+    }
+  }
+}

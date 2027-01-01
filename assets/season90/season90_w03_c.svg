@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="우주 비행복"><title>우주 비행복</title><defs></defs><path d="M36 26 L92 26 L106 56 L92 64 L88 52 L88 108 L68 108 L64 88 L60 108 L40 108 L40 52 L36 64 L22 56 Z" fill="#f8fafc" stroke="#334155" stroke-width="3"/>
+        <rect x="48" y="42" width="32" height="22" rx="4" fill="#1e293b"/>
+        <circle cx="56" cy="53" r="4" fill="#38bdf8"/><rect x="65" y="49" width="10" height="3" fill="#ef4444"/><rect x="65" y="55" width="10" height="3" fill="#22c55e"/>
+        <rect x="40" y="72" width="48" height="8" fill="#2563eb"/>
+        <rect x="42" y="96" width="18" height="12" fill="#475569"/><rect x="68" y="96" width="18" height="12" fill="#475569"/></svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="파도 배경"><title>파도 배경</title><defs><linearGradient id="g_w05d" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#bae6fd"/><stop offset="100%" stop-color="#0284c7"/></linearGradient></defs><rect x="8" y="8" width="112" height="112" rx="14" fill="url(#g_w05d)" stroke="#0369a1" stroke-width="3"/>
+        <circle cx="94" cy="30" r="12" fill="#fde047"/>
+        <path d="M8 74 Q28 60 48 74 T88 74 T120 74 L120 120 L8 120 Z" fill="#0ea5e9"/>
+        <path d="M8 92 Q28 80 48 92 T88 92 T120 92 L120 120 L8 120 Z" fill="#38bdf8"/>
+        <path d="M30 56 Q44 46 58 56 L44 62 Z" fill="#ffffff"/></svg>

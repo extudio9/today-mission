@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="별자리 카드"><title>별자리 카드</title><defs></defs><rect x="24" y="14" width="80" height="100" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="4"/>
+        <polyline points="40,78 52,52 68,62 84,38 92,48" fill="none" stroke="#93c5fd" stroke-width="2.5"/>
+        <circle cx="40" cy="78" r="4" fill="#fef08a"/><circle cx="52" cy="52" r="4.5" fill="#fef08a"/>
+        <circle cx="68" cy="62" r="4" fill="#fef08a"/><circle cx="84" cy="38" r="5" fill="#fde047"/><circle cx="92" cy="48" r="3.5" fill="#fef08a"/>
+        <line x1="38" y1="96" x2="90" y2="96" stroke="#6366f1" stroke-width="3" stroke-linecap="round"/></svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="별 안경"><title>별 안경</title><defs></defs><path d="M14 58 L28 58 M100 58 L114 58" stroke="#1e293b" stroke-width="5" stroke-linecap="round"/>
+        <path d="M56 58 Q64 52 72 58" stroke="#f59e0b" stroke-width="5" fill="none"/>
+        <polygon points="40,34 46,48 61,48 49,57 53,72 40,63 27,72 31,57 19,48 34,48" fill="#38bdf8" fill-opacity="0.72" stroke="#f59e0b" stroke-width="4" stroke-linejoin="round"/>
+        <polygon points="88,34 94,48 109,48 97,57 101,72 88,63 75,72 79,57 67,48 82,48" fill="#38bdf8" fill-opacity="0.72" stroke="#f59e0b" stroke-width="4" stroke-linejoin="round"/>
+        <line x1="33" y1="50" x2="39" y2="56" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+        <line x1="81" y1="50" x2="87" y2="56" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/></svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="숲 산책 의상"><title>숲 산책 의상</title><defs></defs><path d="M38 26 L54 22 L64 34 L74 22 L90 26 L108 52 L94 62 L88 52 L88 108 L40 108 L40 52 L34 62 L20 52 Z" fill="#16a34a" stroke="#14532d" stroke-width="3"/>
+        <path d="M52 24 L64 40 L76 24" fill="#fef3c7"/>
+        <path d="M40 76 L88 76" stroke="#86efac" stroke-width="4"/>
+        <circle cx="64" cy="58" r="7" fill="#fde047"/>
+        <path d="M58 92 L70 92" stroke="#dcfce7" stroke-width="4" stroke-linecap="round"/></svg>

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="첫걸음 배지"><title>첫걸음 배지</title><defs><linearGradient id="g_st_b" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fde047"/><stop offset="100%" stop-color="#f59e0b"/></linearGradient></defs><path d="M44 82 L36 116 L54 106 L64 116 L74 106 L92 116 L84 82 Z" fill="#ef4444"/>
+        <path d="M48 82 L44 108 L54 102 L64 110 L74 102 L84 108 L80 82 Z" fill="#fca5a5" opacity="0.4"/>
+        <circle cx="64" cy="56" r="34" fill="url(#g_st_b)" stroke="#b45309" stroke-width="4"/>
+        <circle cx="64" cy="56" r="25" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4 3"/>
+        <path d="M56 64 C52 56 54 44 62 42 C68 41 72 48 68 58 Z" fill="#f59e0b"/>
+        <circle cx="55" cy="40" r="3.5" fill="#f59e0b"/><circle cx="63" cy="36" r="3.5" fill="#f59e0b"/><circle cx="71" cy="39" r="3" fill="#f59e0b"/>
+        <path d="M56 68 Q64 73 72 68" stroke="#b45309" stroke-width="3" fill="none" stroke-linecap="round"/></svg>

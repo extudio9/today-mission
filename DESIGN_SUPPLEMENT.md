@@ -29,3 +29,22 @@
 2. **iPadOS 저장 정책(6.7)**: 반드시 `Safari > 공유 > 홈 화면에 추가`로 실행해야 브라우저 데이터 자동 정리를 피할 수 있습니다.
 3. **1/2 실측**: `S1 > 지금 동기화` 응답 시간을 확인하고 1초 초과 시에도 앱은 로컬 먼저 반영하므로 아이 체감은 유지됩니다.
 4. **8번 시트 소유 계정**: 아빠 구글 계정 1개로 확정하여 `Code.gs`를 배포합니다(만 14세 미만 아이 계정 미생성).
+
+
+---
+
+## 6. [선택·자발적] Season 90 동기화 가정 서버 원자 구매 프로토콜 설계 (`s90-atomic-v1`)
+
+> **중요 안전 원칙**: 이 프로토콜은 기존 사용자의 Google Sheets 구조나 `Code.gs`를 자동으로 변경하지 않으며, 기본 배포본(`v2.7.1`)의 `Code.gs`는 `v2.6.7(8fa18cf)`과 100% 동일하게 유지됩니다. 동기화 가정의 기존 사용자는 무료 성장판·스타터 선택·13주 성취·착용/해제·목표 찜을 제한 없이 사용할 수 있으며, 서버 원자 구매를 지원하는 별도 백엔드/스크립트를 자발적으로 연동한 가정에만 유료 상점 결제가 활성화됩니다.
+
+### 6.1 클라이언트 안전 게이트 (`store.js`)
+- 공개 API `MissionStore.purchaseSeason90Item(kidId, sku, opts)`는 **클라이언트 주입 영수증(`opts.serverReceipt`)을 일절 신뢰하지 않으며**, `canSync(homeId) === true`인 동기화 가정에서는 항상 `sync_atomic_purchase_unsupported`로 차단합니다.
+- 오직 비동기 서버 어댑터 경로 `MissionStore.purchaseSeason90ItemWithServer(kidId, sku, serverAdapter, opts)`만:
+  1. `serverAdapter.getCapabilities({ homeId })`로 `atomicPurchase === true`를 사전 확인하고,
+  2. `serverAdapter.confirmPurchase({ homeId, kidId, sku, price, eventId })`를 호출해 서버 잠금(`LockService` 등) 기반 원장 검증 결과를 받은 뒤,
+  3. 비공개 내부 심볼 토큰(`INTERNAL_SERVER_PURCHASE_TOKEN`)을 통해서만 로컬 원장·소유권 반영을 허용합니다.
+
+### 6.2 선택 서버 응답 규격
+- `getCapabilities({ homeId }) -> { atomicPurchase: true, protocolVersion: "s90-atomic-v1" }`
+- `confirmPurchase({ homeId, kidId, sku, price, eventId }) -> { accepted: true, atomicVerified: true, homeId, kidId, sku, txId, confirmedBalance }`
+- 서버는 동일 `eventId` 재시도에 멱등 응답을 반환하고, 잔액 부족 또는 이미 보유한 SKU에 대해 `accepted: false`로 거절해야 합니다.

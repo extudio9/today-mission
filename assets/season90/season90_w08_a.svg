@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="붓 핀"><title>붓 핀</title><defs></defs><rect x="24" y="74" width="80" height="8" rx="4" fill="#d97706"/>
+        <g transform="rotate(-25 64 56)">
+        <rect x="22" y="52" width="60" height="10" rx="5" fill="#ea580c"/>
+        <rect x="78" y="52" width="12" height="10" fill="#cbd5e1"/>
+        <path d="M90 50 C104 48 112 56 108 62 C100 66 90 64 90 62 Z" fill="#ec4899"/>
+        </g></svg>

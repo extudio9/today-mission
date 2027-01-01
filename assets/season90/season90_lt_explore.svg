@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="나의 탐험 컬렉션"><title>나의 탐험 컬렉션</title><defs><linearGradient id="g_lt1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#14532d"/></linearGradient></defs><rect x="6" y="6" width="116" height="116" rx="16" fill="url(#g_lt1)" stroke="#fbbf24" stroke-width="4"/>
+        <polygon points="14,96 48,42 82,96" fill="#f59e0b" stroke="#78350f" stroke-width="3"/>
+        <polygon points="48,42 36,96 60,96" fill="#fef3c7"/>
+        <circle cx="96" cy="28" r="10" fill="#fef08a"/>
+        <line x1="88" y1="98" x2="96" y2="66" stroke="#e2e8f0" stroke-width="4"/>
+        <line x1="104" y1="98" x2="96" y2="66" stroke="#e2e8f0" stroke-width="4"/>
+        <rect x="78" y="54" width="32" height="10" rx="4" fill="#38bdf8" transform="rotate(-20 94 59)"/>
+        <rect x="16" y="102" width="96" height="12" rx="6" fill="#22c55e"/></svg>

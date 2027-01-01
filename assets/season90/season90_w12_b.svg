@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="지도"><title>지도</title><defs></defs><polygon points="16,32 48,22 80,32 112,22 112,96 80,106 48,96 16,106" fill="#fef3c7" stroke="#92400e" stroke-width="3"/>
+        <line x1="48" y1="22" x2="48" y2="96" stroke="#d97706" stroke-width="2.5"/>
+        <line x1="80" y1="32" x2="80" y2="106" stroke="#d97706" stroke-width="2.5"/>
+        <path d="M28 84 Q50 56 68 68 T98 44" fill="none" stroke="#ef4444" stroke-width="3.5" stroke-dasharray="5 4"/>
+        <circle cx="98" cy="44" r="5" fill="#ef4444"/></svg>

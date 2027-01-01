@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="첫 여정 스탬프"><title>첫 여정 스탬프</title><defs></defs><circle cx="64" cy="64" r="46" fill="#fef3c7" stroke="#d97706" stroke-width="5" stroke-dasharray="8 4"/>
+        <circle cx="64" cy="64" r="36" fill="#fde68a" stroke="#b45309" stroke-width="2"/>
+        <path d="M40 78 Q56 54 64 56 Q72 58 88 38" stroke="#b45309" stroke-width="4" fill="none" stroke-dasharray="5 4" stroke-linecap="round"/>
+        <circle cx="40" cy="78" r="5" fill="#d97706"/>
+        <path d="M88 38 L88 26 L100 32 L88 38 Z" fill="#ef4444"/></svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="조개 컬렉션"><title>조개 컬렉션</title><defs></defs><rect x="18" y="24" width="92" height="80" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-width="3.5"/>
+        <path d="M44 42 C34 42 30 52 34 62 L54 62 C58 52 54 42 44 42 Z" fill="#f9a8d4"/>
+        <circle cx="84" cy="52" r="11" fill="#fde047" stroke="#ca8a04" stroke-width="2"/>
+        <polygon points="44,74 47,82 55,82 49,87 51,95 44,90 37,95 39,87 33,82 41,82" fill="#fb923c"/>
+        <ellipse cx="84" cy="84" rx="13" ry="9" fill="#67e8f9" stroke="#0891b2" stroke-width="2"/></svg>

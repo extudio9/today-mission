@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="하늘 정원 배경"><title>하늘 정원 배경</title><defs><linearGradient id="g_w11d" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#7dd3fc"/><stop offset="100%" stop-color="#e0f2fe"/></linearGradient></defs><rect x="8" y="8" width="112" height="112" rx="14" fill="url(#g_w11d)" stroke="#0284c7" stroke-width="3"/>
+        <path d="M24 88 C24 72 44 68 54 78 C64 66 86 68 94 80 C108 78 112 96 98 100 L30 100 C18 100 18 90 24 88 Z" fill="#ffffff"/>
+        <path d="M32 64 Q64 26 96 64" fill="none" stroke="#f472b6" stroke-width="5"/>
+        <path d="M38 64 Q64 34 90 64" fill="none" stroke="#fde047" stroke-width="5"/>
+        <path d="M44 64 Q64 42 84 64" fill="none" stroke="#4ade80" stroke-width="5"/></svg>

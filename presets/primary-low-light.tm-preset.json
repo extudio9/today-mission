@@ -1,0 +1,60 @@
+{
+  "format": "today-mission/reward-preset",
+  "schemaVersion": 1,
+  "presetVersion": "1.1.0",
+  "presetId": "primary-low-light",
+  "displayName": "초등 저학년 · 가볍게 (주 3일 기본 월·수·금 15C / 주 5일 선택 최대 25C)",
+  "settings": {
+    "schedule": {
+      "days": [
+        1,
+        3,
+        5
+      ],
+      "recognizedDaysGoal": 2,
+      "requiredMissionsPerDay": 2,
+      "allowRescheduleWithinWeek": false
+    },
+    "missions": [
+      {
+        "templateKey": "low_read_10",
+        "title": "책 읽기 10분",
+        "minutes": 10,
+        "coins": 2,
+        "required": true,
+        "completionPolicy": "inherit"
+      },
+      {
+        "templateKey": "low_math_10",
+        "title": "수학 복습 5~10분",
+        "minutes": 10,
+        "coins": 3,
+        "required": true,
+        "completionPolicy": "inherit"
+      }
+    ],
+    "budget": {
+      "dailyPlannedCap": 5,
+      "weeklyPlannedCap": 15,
+      "moneyBudgetKRW": 0
+    },
+    "rewardPlan": {
+      "catalogRef": "season90-v1",
+      "durationDays": 91,
+      "allowAfterEnd": true,
+      "familyChoiceEnabled": false,
+      "familyChoices": [
+        "가족 영화 고르기",
+        "보드게임 고르기",
+        "산책길 고르기",
+        "주말 요리 메뉴 고르기",
+        "20분 함께 만들기"
+      ]
+    },
+    "parentReport": {
+      "cadence": "weekly",
+      "reminders": "exceptionsOnly",
+      "approvalDefault": "inherit"
+    }
+  }
+}

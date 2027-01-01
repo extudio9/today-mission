@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="미니 등대"><title>미니 등대</title><defs></defs><polygon points="48,108 54,42 74,42 80,108" fill="#ffffff" stroke="#1e293b" stroke-width="3"/>
+        <polygon points="52,60 76,60 77,74 51,74" fill="#ef4444"/>
+        <polygon points="50,86 78,86 79,98 49,98" fill="#ef4444"/>
+        <rect x="52" y="28" width="24" height="14" rx="2" fill="#fef08a" stroke="#1e293b" stroke-width="2.5"/>
+        <polygon points="48,28 64,14 80,28" fill="#dc2626"/>
+        <path d="M76 32 L114 22 L114 42 Z" fill="#fef08a" opacity="0.5"/>
+        <rect x="34" y="106" width="60" height="8" rx="4" fill="#0284c7"/></svg>

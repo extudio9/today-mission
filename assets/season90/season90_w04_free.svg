@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="첫 달 성장 액자"><title>첫 달 성장 액자</title><defs></defs><rect x="20" y="18" width="88" height="92" rx="8" fill="#b45309" stroke="#78350f" stroke-width="4"/>
+        <rect x="30" y="28" width="68" height="72" rx="3" fill="#fffbeb"/>
+        <path d="M64 84 L64 52" stroke="#15803d" stroke-width="4" stroke-linecap="round"/>
+        <path d="M64 64 C50 62 46 48 56 44 C62 48 64 58 64 64 Z" fill="#22c55e"/>
+        <path d="M64 58 C78 56 82 42 72 38 C66 42 64 52 64 58 Z" fill="#4ade80"/>
+        <circle cx="64" cy="36" r="6" fill="#fbbf24"/></svg>

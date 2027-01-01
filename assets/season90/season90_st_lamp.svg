@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="응원 무드등"><title>응원 무드등</title><defs><radialGradient id="g_st_l" cx="50%" cy="45%" r="50%"><stop offset="0%" stop-color="#fef9c3"/><stop offset="65%" stop-color="#fde047"/><stop offset="100%" stop-color="#f59e0b"/></radialGradient></defs><circle cx="64" cy="54" r="42" fill="#fef08a" opacity="0.28"/>
+        <circle cx="64" cy="54" r="28" fill="url(#g_st_l)" stroke="#d97706" stroke-width="3"/>
+        <path d="M54 50 Q58 44 62 50 M68 50 Q72 44 76 50" stroke="#92400e" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+        <path d="M57 59 Q64 66 71 59" stroke="#92400e" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+        <rect x="52" y="81" width="24" height="10" rx="3" fill="#78350f"/>
+        <path d="M40 106 L88 106 L80 91 L48 91 Z" fill="#b45309"/>
+        <rect x="34" y="106" width="60" height="8" rx="4" fill="#78350f"/></svg>

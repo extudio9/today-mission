@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="정원 배경"><title>정원 배경</title><defs><linearGradient id="g_w02d" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#dcfce7"/><stop offset="100%" stop-color="#86efac"/></linearGradient></defs><rect x="8" y="8" width="112" height="112" rx="14" fill="url(#g_w02d)" stroke="#15803d" stroke-width="3"/>
+        <circle cx="96" cy="28" r="12" fill="#fde047"/>
+        <path d="M8 84 Q40 68 72 82 Q100 94 120 78 L120 120 L8 120 Z" fill="#22c55e"/>
+        <rect x="26" y="54" width="10" height="32" fill="#92400e"/>
+        <circle cx="31" cy="46" r="18" fill="#16a34a"/>
+        <circle cx="84" cy="96" r="5" fill="#f472b6"/><circle cx="98" cy="102" r="5" fill="#fbbf24"/><circle cx="52" cy="100" r="5" fill="#ffffff"/></svg>

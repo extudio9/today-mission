@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="나침반"><title>나침반</title><defs></defs><circle cx="64" cy="64" r="42" fill="#d97706" stroke="#78350f" stroke-width="4"/>
+        <circle cx="64" cy="64" r="33" fill="#fffbeb"/>
+        <polygon points="64,34 72,64 64,58 56,64" fill="#ef4444"/>
+        <polygon points="64,94 72,64 64,70 56,64" fill="#334155"/>
+        <circle cx="64" cy="64" r="5" fill="#fbbf24"/></svg>

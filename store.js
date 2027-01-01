@@ -10,6 +10,7 @@
   const STORAGE_KEY = 'today_mission_state_v4';
   const QUEUE_KEY = 'today_mission_queue_v4';
   const LOCAL_PREF_KEY = 'today_mission_local_pref_v4';
+  const TX_JOURNAL_KEY = 'today_mission_tx_journal_v1';
 
   const THEME_PRESETS = [
     { name: '해바라기', color: '#F59E0B', soft: '#FEF3C7' },
@@ -114,7 +115,7 @@
   function uid(prefix) { return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`; }
 
   const PIN_GUARD_KEY = 'today_mission_pin_guard_v1';
-  const storageHealth = { loadCorrupted: false, loadReadFailed: false, corruptedKeys: [], rawBackup: '', rawBackups: { state: '', queue: '', pref: '' }, lastSaveOk: true, lastError: '' };
+  const storageHealth = { loadCorrupted: false, loadReadFailed: false, txRecoveryLocked: false, corruptedKeys: [], rawBackup: '', rawBackups: { state: '', queue: '', pref: '' }, lastSaveOk: true, lastError: '' };
 
   function emitStorageError(type, message, key) {
     storageHealth.lastError = message || '저장소 오류가 발생했습니다.';
@@ -300,15 +301,212 @@
   // Track failed writes so an auth-only save cannot clear unrelated storage errors.
   const failedWriteKeys = new Set();
 
+  function _isPlainObj(v) {
+    return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  }
+
+  // P0-1 (v2.7.4): Strict triplet validator distinguishing missing keys from explicit null
+  // and verifying each non-null snapshot string parses to the expected root JSON structure.
+  function _validateTripletSnapshot(triplet) {
+    if (!_isPlainObj(triplet)) return false;
+    const hasOwn = Object.prototype.hasOwnProperty;
+    if (!hasOwn.call(triplet, 'state') || !hasOwn.call(triplet, 'queue') || !hasOwn.call(triplet, 'pref')) {
+      return false;
+    }
+    const checkField = (val, kind) => {
+      if (val === null) return true;
+      if (typeof val !== 'string' || val.length === 0) return false;
+      try {
+        const parsed = JSON.parse(val);
+        if (kind === 'state') return _isPlainObj(parsed) && Array.isArray(parsed.home);
+        if (kind === 'queue') return Array.isArray(parsed);
+        if (kind === 'pref') return _isPlainObj(parsed);
+        return false;
+      } catch (_) {
+        return false;
+      }
+    };
+    return checkField(triplet.state, 'state') && checkField(triplet.queue, 'queue') && checkField(triplet.pref, 'pref');
+  }
+
+  function _validateTxJournalObject(parsed) {
+    if (!_isPlainObj(parsed)) return { valid: false, reason: 'not_object' };
+    if (parsed.version !== undefined && parsed.version !== 1) return { valid: false, reason: 'invalid_version' };
+    const phase = parsed.phase || parsed.status || '';
+    if (typeof phase !== 'string' || !['preparing', 'committed', 'rolled_back', 'pending'].includes(phase)) {
+      return { valid: false, reason: 'invalid_phase' };
+    }
+    if (parsed.version === 1) {
+      if (typeof parsed.txId !== 'string' || !parsed.txId.trim()) return { valid: false, reason: 'invalid_txid' };
+    } else if (parsed.txId !== undefined && typeof parsed.txId !== 'string') {
+      return { valid: false, reason: 'invalid_txid' };
+    }
+    if (phase === 'committed') {
+      if (typeof parsed.txId !== 'string' || !parsed.txId.trim()) return { valid: false, reason: 'committed_missing_txid' };
+      if (parsed.prev !== undefined && !_validateTripletSnapshot(parsed.prev)) return { valid: false, reason: 'invalid_prev' };
+      if (parsed.next !== undefined && !_validateTripletSnapshot(parsed.next)) return { valid: false, reason: 'invalid_next' };
+      return { valid: true, phase };
+    }
+    if (phase === 'rolled_back') {
+      if (!_validateTripletSnapshot(parsed.prev)) return { valid: false, reason: 'invalid_prev' };
+      if (parsed.next !== undefined && !_validateTripletSnapshot(parsed.next)) return { valid: false, reason: 'invalid_next' };
+      return { valid: true, phase };
+    }
+    // 'preparing' (current) or 'pending' (legacy)
+    if (!_validateTripletSnapshot(parsed.prev)) return { valid: false, reason: 'invalid_prev' };
+    if (parsed.version === 1 || parsed.next !== undefined) {
+      if (!_validateTripletSnapshot(parsed.next)) return { valid: false, reason: 'invalid_next' };
+    }
+    return { valid: true, phase };
+  }
+
+  function _storageMatchesTriplet(triplet) {
+    if (!_validateTripletSnapshot(triplet)) return false;
+    try {
+      const curS = global.localStorage.getItem(STORAGE_KEY);
+      const curQ = global.localStorage.getItem(QUEUE_KEY);
+      const curP = global.localStorage.getItem(LOCAL_PREF_KEY);
+      return curS === triplet.state && curQ === triplet.queue && curP === triplet.pref;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function _restoreTriplet(triplet) {
+    if (!_validateTripletSnapshot(triplet)) return false;
+    const restoreKey = (k, val) => {
+      try {
+        if (val === null) global.localStorage.removeItem(k);
+        else global.localStorage.setItem(k, String(val));
+        return true;
+      } catch (_) { return false; }
+    };
+    const r1 = restoreKey(STORAGE_KEY, triplet.state);
+    const r2 = restoreKey(QUEUE_KEY, triplet.queue);
+    const r3 = restoreKey(LOCAL_PREF_KEY, triplet.pref);
+    return r1 && r2 && r3;
+  }
+
+  function _lockCorruptedJournal(rawJ, msg) {
+    storageHealth.txRecoveryLocked = true;
+    storageHealth.loadCorrupted = true;
+    storageHealth.rawCorruptedJournal = String(rawJ);
+    if (storageHealth.rawBackups && typeof storageHealth.rawBackups === 'object') {
+      storageHealth.rawBackups.journal = String(rawJ);
+    }
+    if (!storageHealth.corruptedKeys.includes(TX_JOURNAL_KEY)) {
+      storageHealth.corruptedKeys.push(TX_JOURNAL_KEY);
+    }
+    storageHealth.lastSaveOk = false;
+    emitStorageError('corrupted', msg || '저장 복구 저널이 손상되어 원본 보호 잠금 상태로 전환했습니다.', TX_JOURNAL_KEY);
+  }
+
+  function recoverPendingTxJournal() {
+    let rawJ = null;
+    try {
+      rawJ = global.localStorage.getItem(TX_JOURNAL_KEY);
+    } catch (_) {
+      storageHealth.txRecoveryLocked = true;
+      storageHealth.loadReadFailed = true;
+      storageHealth.lastSaveOk = false;
+      emitStorageError('read', '트랜잭션 저널을 읽지 못해 원본 보호 잠금 상태로 전환했습니다.', TX_JOURNAL_KEY);
+      return { ok: false, status: 'read_failed' };
+    }
+    if (!rawJ) {
+      storageHealth.txRecoveryLocked = false;
+      return { ok: true, status: 'none' };
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawJ);
+    } catch (_) {
+      // Corrupted journal JSON: isolate raw backup without deleting journal or touching storage
+      _lockCorruptedJournal(rawJ, '저장 복구 저널이 손상되어 원본 보호 잠금 상태로 전환했습니다.');
+      return { ok: false, status: 'corrupted_journal' };
+    }
+
+    // P0-1 (v2.7.4): Structural schema validation BEFORE any restore or cleanup
+    const jCheck = _validateTxJournalObject(parsed);
+    if (!jCheck.valid) {
+      _lockCorruptedJournal(rawJ, '저장 복구 저널 구조가 불완전하거나 손상되어 원본 보호 잠금 상태로 전환했습니다.');
+      return { ok: false, status: 'corrupted_journal_schema', reason: jCheck.reason };
+    }
+
+    const phase = jCheck.phase;
+    // Case 1: Commit already finalized OR all 3 keys already match validated next -> NEVER roll back!
+    if (phase === 'committed' || (parsed.next && _storageMatchesTriplet(parsed.next))) {
+      try { global.localStorage.removeItem(TX_JOURNAL_KEY); } catch (_) {}
+      storageHealth.txRecoveryLocked = false;
+      return { ok: true, status: 'committed_preserved' };
+    }
+    // Case 2: Already rolled back and disk matches validated prev -> clean up journal only
+    if (phase === 'rolled_back' && _storageMatchesTriplet(parsed.prev)) {
+      try { global.localStorage.removeItem(TX_JOURNAL_KEY); } catch (_) {}
+      storageHealth.txRecoveryLocked = false;
+      return { ok: true, status: 'rollback_cleaned' };
+    }
+    // Case 3: Interrupted partial write -> restore validated prev atomically before allowing any reads/writes
+    const restored = _restoreTriplet(parsed.prev);
+    if (restored) {
+      try {
+        global.localStorage.removeItem(TX_JOURNAL_KEY);
+      } catch (_) {
+        // If removeItem fails after successful restore, mark rolled_back so next load won't re-fail
+        try {
+          global.localStorage.setItem(TX_JOURNAL_KEY, JSON.stringify({
+            version: 1, txId: parsed.txId || uid('tx'), phase: 'rolled_back', ts: Date.now(), prev: parsed.prev
+          }));
+        } catch (__) {}
+      }
+      storageHealth.txRecoveryLocked = false;
+      return { ok: true, status: 'rolled_back' };
+    }
+    // Restore failed -> MUST keep journal intact and lock writes/reads/auth/sync!
+    storageHealth.txRecoveryLocked = true;
+    storageHealth.loadCorrupted = true;
+    storageHealth.lastSaveOk = false;
+    emitStorageError('quota', '이전 저장 복구에 실패해 원본 보호 잠금 상태로 전환했습니다. 저장 공간을 확보한 뒤 다시 읽기를 눌러 복구를 재시도해 주세요.', TX_JOURNAL_KEY);
+    return { ok: false, status: 'recovery_failed_locked' };
+  }
+
+  function hasPendingTxJournal() {
+    try {
+      const rawJ = global.localStorage.getItem(TX_JOURNAL_KEY);
+      if (!rawJ) return false;
+      const parsed = JSON.parse(rawJ);
+      const jCheck = _validateTxJournalObject(parsed);
+      if (!jCheck.valid) return true;
+      const phase = jCheck.phase;
+      if (phase === 'committed') return false;
+      if (phase === 'rolled_back' && _storageMatchesTriplet(parsed.prev)) return false;
+      if (parsed.next && _storageMatchesTriplet(parsed.next)) return false;
+      return true;
+    } catch (_) {
+      return true;
+    }
+  }
+
   function load() {
     storageHealth.loadCorrupted = false;
     storageHealth.loadReadFailed = false;
+    storageHealth.txRecoveryLocked = false;
     storageHealth.corruptedKeys = [];
     storageHealth.rawBackup = '';
-    storageHealth.rawBackups = { state: '', queue: '', pref: '' };
+    storageHealth.rawCorruptedJournal = '';
+    storageHealth.rawBackups = { state: '', queue: '', pref: '', journal: '' };
     storageHealth.lastSaveOk = true;
     storageHealth.lastError = '';
     failedWriteKeys.clear();
+
+    // P0-1: Recover any interrupted multi-key disk transaction before reading keys
+    const txRec = recoverPendingTxJournal();
+    if (!txRec.ok) {
+      // Do NOT read partial/unrecovered state into memory while recovery is locked
+      state = createEmptyState();
+      queue = [];
+      localPref = createDefaultLocalPref();
+      return state;
+    }
 
     let rawStateStr = null;
     try { rawStateStr = global.localStorage.getItem(STORAGE_KEY); }
@@ -462,10 +660,16 @@
   }
 
   function isStorageWriteLocked() {
-    return Boolean(storageHealth.loadCorrupted || storageHealth.loadReadFailed);
+    return Boolean(storageHealth.loadCorrupted || storageHealth.loadReadFailed || storageHealth.txRecoveryLocked || hasPendingTxJournal());
   }
 
   function saveLocalOnly() {
+    if (storageHealth.txRecoveryLocked || hasPendingTxJournal()) {
+      storageHealth.txRecoveryLocked = true;
+      storageHealth.lastSaveOk = false;
+      emitStorageError('corrupted', '완료되지 않은 복구 저널이 남아 있어 쓰기가 잠겼습니다. 다시 읽기를 눌러 복구를 먼저 완료해 주세요.', TX_JOURNAL_KEY);
+      return false;
+    }
     if (storageHealth.loadReadFailed) {
       storageHealth.lastSaveOk = false;
       emitStorageError('read', '저장소 읽기 오류로 원본 보호 잠금 중입니다. 상태·대기열·설정의 자동 쓰기가 차단되었으니 다시 읽기를 시도해 주세요.', STORAGE_KEY);
@@ -476,21 +680,116 @@
       emitStorageError('corrupted', '손상된 원본 데이터를 보호하기 위해 자동 덮어쓰기를 중단했습니다. 백업을 내보낸 뒤 복구해 주세요.', STORAGE_KEY);
       return false;
     }
-    const ok1 = lsSet(STORAGE_KEY, state);
-    const ok2 = lsSet(QUEUE_KEY, queue);
-    const ok3 = lsSet(LOCAL_PREF_KEY, localPref);
+
+    let nextStateStr, nextQueueStr, nextPrefStr;
+    try {
+      nextStateStr = JSON.stringify(state);
+      nextQueueStr = JSON.stringify(queue);
+      nextPrefStr = JSON.stringify(localPref);
+    } catch (_) {
+      storageHealth.lastSaveOk = false;
+      emitStorageError('quota', '데이터 직렬화에 실패해 저장을 중단했습니다.', STORAGE_KEY);
+      return false;
+    }
+
+    let prevState = null, prevQueue = null, prevPref = null;
+    try {
+      prevState = global.localStorage.getItem(STORAGE_KEY);
+      prevQueue = global.localStorage.getItem(QUEUE_KEY);
+      prevPref = global.localStorage.getItem(LOCAL_PREF_KEY);
+    } catch (_) {
+      storageHealth.lastSaveOk = false;
+      emitStorageError('read', '기존 저장 상태를 확인하지 못해 저장을 중단했습니다.', STORAGE_KEY);
+      return false;
+    }
+
+    // No-op optimization when disk already matches exact strings
+    if (prevState === nextStateStr && prevQueue === nextQueueStr && prevPref === nextPrefStr) {
+      try { global.localStorage.removeItem(TX_JOURNAL_KEY); } catch (_) {}
+      failedWriteKeys.clear();
+      storageHealth.lastSaveOk = true;
+      storageHealth.lastError = '';
+      return true;
+    }
+
+    // P0-1: Write preparing journal with BOTH prev and next so commit vs partial crash is unambiguous
+    const txId = uid('tx');
+    const journalObj = {
+      version: 1,
+      txId,
+      phase: 'preparing',
+      ts: Date.now(),
+      prev: { state: prevState, queue: prevQueue, pref: prevPref },
+      next: { state: nextStateStr, queue: nextQueueStr, pref: nextPrefStr }
+    };
+    try {
+      global.localStorage.setItem(TX_JOURNAL_KEY, JSON.stringify(journalObj));
+    } catch (_) {
+      failedWriteKeys.add(TX_JOURNAL_KEY);
+      storageHealth.lastSaveOk = false;
+      emitStorageError('quota', '기기 저장 공간이 부족해 안전한 원자 저장을 시작할 수 없었습니다. 기존 데이터는 보존되었습니다.', TX_JOURNAL_KEY);
+      return false;
+    }
+
+    const writeRaw = (k, s) => {
+      try { global.localStorage.setItem(k, s); return true; }
+      catch (_) { return false; }
+    };
+    const restoreRaw = (k, prevVal) => {
+      try {
+        if (prevVal === null || prevVal === undefined) global.localStorage.removeItem(k);
+        else global.localStorage.setItem(k, prevVal);
+        return true;
+      } catch (_) { return false; }
+    };
+
+    let ok1 = false, ok2 = false, ok3 = false;
+    ok1 = writeRaw(STORAGE_KEY, nextStateStr);
+    if (ok1) ok2 = writeRaw(QUEUE_KEY, nextQueueStr);
+    if (ok1 && ok2) ok3 = writeRaw(LOCAL_PREF_KEY, nextPrefStr);
+
     const allOk = ok1 && ok2 && ok3;
     failedWriteKeys.clear();
     if (!ok1) failedWriteKeys.add(STORAGE_KEY);
-    if (!ok2) failedWriteKeys.add(QUEUE_KEY);
-    if (!ok3) failedWriteKeys.add(LOCAL_PREF_KEY);
-    storageHealth.lastSaveOk = allOk;
-    if (!allOk) {
-      emitStorageError('quota', '기기 저장 공간이 부족하거나 저장이 차단되어 변경 사항이 저장되지 않았습니다.', !ok1 ? STORAGE_KEY : (!ok2 ? QUEUE_KEY : LOCAL_PREF_KEY));
-    } else {
+    if (ok1 && !ok2) failedWriteKeys.add(QUEUE_KEY);
+    if (ok1 && ok2 && !ok3) failedWriteKeys.add(LOCAL_PREF_KEY);
+
+    if (allOk) {
+      // Mark committed first, then remove journal. Even if removeItem fails, commit is durable & never rolled back!
+      try {
+        global.localStorage.setItem(TX_JOURNAL_KEY, JSON.stringify({ version: 1, txId, phase: 'committed', ts: Date.now() }));
+      } catch (_) {}
+      try { global.localStorage.removeItem(TX_JOURNAL_KEY); } catch (_) {}
+      storageHealth.lastSaveOk = true;
       storageHealth.lastError = '';
+      return true;
     }
-    return allOk;
+
+    // Atomic rollback of any keys written before the failure
+    let rollbackOk = true;
+    if (ok3) rollbackOk = restoreRaw(LOCAL_PREF_KEY, prevPref) && rollbackOk;
+    if (ok2) rollbackOk = restoreRaw(QUEUE_KEY, prevQueue) && rollbackOk;
+    if (ok1) rollbackOk = restoreRaw(STORAGE_KEY, prevState) && rollbackOk;
+    if (rollbackOk) {
+      try {
+        global.localStorage.removeItem(TX_JOURNAL_KEY);
+      } catch (_) {
+        try {
+          global.localStorage.setItem(TX_JOURNAL_KEY, JSON.stringify({ version: 1, txId, phase: 'rolled_back', ts: Date.now(), prev: journalObj.prev }));
+        } catch (__) {}
+      }
+    } else {
+      // Rollback itself failed -> MUST keep TX_JOURNAL_KEY intact and lock all writes/auth/sync until recovered
+      storageHealth.txRecoveryLocked = true;
+      storageHealth.loadCorrupted = true;
+    }
+
+    storageHealth.lastSaveOk = false;
+    const failedKey = !ok1 ? STORAGE_KEY : (!ok2 ? QUEUE_KEY : LOCAL_PREF_KEY);
+    emitStorageError('quota', rollbackOk
+      ? '기기 저장 공간이 부족하거나 저장이 차단되어 모든 변경 사항을 이전 상태로 안전하게 되돌렸습니다.'
+      : '저장 및 롤백에 실패해 원본 보호 잠금 상태로 전환했습니다. 저장 공간 확보 후 다시 읽기를 시도해 주세요.', failedKey);
+    return false;
   }
 
   // PIN and recovery fields live entirely in LOCAL_PREF_KEY. Commit them with
@@ -515,9 +814,11 @@
     return {
       loadCorrupted: storageHealth.loadCorrupted,
       loadReadFailed: storageHealth.loadReadFailed,
+      txRecoveryLocked: storageHealth.txRecoveryLocked,
       writeLocked: isStorageWriteLocked(),
       corruptedKeys: storageHealth.corruptedKeys.slice(),
-      hasRawBackup: Boolean(storageHealth.rawBackup || storageHealth.rawBackups.state || storageHealth.rawBackups.queue || storageHealth.rawBackups.pref),
+      hasRawBackup: Boolean(storageHealth.rawBackup || storageHealth.rawCorruptedJournal || storageHealth.rawBackups.state || storageHealth.rawBackups.queue || storageHealth.rawBackups.pref),
+      rawCorruptedJournal: storageHealth.rawCorruptedJournal || '',
       lastSaveOk: storageHealth.lastSaveOk,
       lastError: storageHealth.lastError
     };
@@ -525,7 +826,10 @@
 
   function retryLoadLocal() {
     load();
-    return !storageHealth.loadReadFailed && !storageHealth.loadCorrupted;
+    return !storageHealth.loadReadFailed && !storageHealth.loadCorrupted && !storageHealth.txRecoveryLocked;
+  }
+  function retryPendingTxRecovery() {
+    return retryLoadLocal();
   }
 
   function retrySaveLocal() {
@@ -533,26 +837,432 @@
     return saveLocalOnly();
   }
 
-  function exportRawCorruptedBackup() {
-    if (storageHealth.corruptedKeys.length === 1 && storageHealth.corruptedKeys[0] === STORAGE_KEY) {
-      return storageHealth.rawBackups.state || storageHealth.rawBackup || '';
-    }
-    if (storageHealth.corruptedKeys.length > 0) {
-      return JSON.stringify({
-        exported_at: new Date().toISOString(),
-        corruptedKeys: storageHealth.corruptedKeys.slice(),
-        raw: Object.assign({}, storageHealth.rawBackups)
-      }, null, 2);
-    }
-    return storageHealth.rawBackup || '';
+  function _isPlainObj(v) {
+    return Boolean(v && typeof v === 'object' && !Array.isArray(v));
   }
 
-  function clearCorruptedLock() {
-    storageHealth.loadCorrupted = false;
-    storageHealth.corruptedKeys = [];
-    storageHealth.rawBackup = '';
-    storageHealth.rawBackups = { state: '', queue: '', pref: '' };
-    return saveLocalOnly();
+  function _redactPrefSecretsForBackup(rawPrefStr) {
+    if (!rawPrefStr) return '';
+    try {
+      const pp = JSON.parse(rawPrefStr);
+      if (!_isPlainObj(pp)) return '[REDACTED_NON_OBJECT_PREF]';
+      if (_isPlainObj(pp.homes)) {
+        Object.keys(pp.homes).forEach((hid) => {
+          const hp = pp.homes[hid];
+          if (!_isPlainObj(hp)) return;
+          if (hp.parentPinHash) hp.parentPinHash = '[REDACTED]';
+          if (hp.parentPin) hp.parentPin = '[REDACTED]';
+          if (hp.recoveryCodeHash) hp.recoveryCodeHash = '[REDACTED]';
+          if (hp.recoveryCode) hp.recoveryCode = '[REDACTED]';
+        });
+      }
+      return JSON.stringify(pp);
+    } catch (_) {
+      return '[REDACTED_UNPARSEABLE_PREF]';
+    }
+  }
+
+  function inspectCorruptedRecovery() {
+    let rawState = null, rawQueue = null, rawPref = null, rawTx = null;
+    try { rawState = global.localStorage.getItem(STORAGE_KEY); } catch (_) { return { ok: false, readFailed: true, canRecoverVerifiedState: false, identityValid: false }; }
+    try { rawQueue = global.localStorage.getItem(QUEUE_KEY); } catch (_) { return { ok: false, readFailed: true, canRecoverVerifiedState: false, identityValid: false }; }
+    try { rawPref = global.localStorage.getItem(LOCAL_PREF_KEY); } catch (_) { return { ok: false, readFailed: true, canRecoverVerifiedState: false, identityValid: false }; }
+    try { rawTx = global.localStorage.getItem(TX_JOURNAL_KEY); } catch (_) { return { ok: false, readFailed: true, canRecoverVerifiedState: false, identityValid: false }; }
+
+    let stateValid = false;
+    let parsedState = null;
+    let nonDemoHomeIds = [];
+    let summary = { homes: 0, kids: 0, coinLedgerCount: 0, dayCardCount: 0 };
+    if (rawState === null || rawState === '') {
+      stateValid = true;
+    } else {
+      try {
+        const ps = JSON.parse(rawState);
+        if (_isPlainObj(ps) && Array.isArray(ps.home)) {
+          stateValid = true;
+          parsedState = ps;
+          summary.homes = ps.home.length;
+          summary.kids = Array.isArray(ps.kid) ? ps.kid.length : 0;
+          summary.coinLedgerCount = Array.isArray(ps.coin) ? ps.coin.length : 0;
+          summary.dayCardCount = Array.isArray(ps.day_card) ? ps.day_card.length : 0;
+          nonDemoHomeIds = ps.home
+            .filter((h) => _isPlainObj(h) && h.id && !h.is_demo && !String(h.id).startsWith('demo_'))
+            .map((h) => String(h.id));
+        }
+      } catch (_) { stateValid = false; }
+    }
+
+    let queueValid = false;
+    if (rawQueue === null || rawQueue === '') {
+      queueValid = true;
+    } else {
+      try {
+        const pq = JSON.parse(rawQueue);
+        queueValid = Array.isArray(pq);
+      } catch (_) { queueValid = false; }
+    }
+
+    let prefValid = false;
+    let parsedPref = null;
+    if (rawPref === null || rawPref === '') {
+      prefValid = nonDemoHomeIds.length === 0;
+    } else {
+      try {
+        const pp = JSON.parse(rawPref);
+        if (_isPlainObj(pp)) {
+          prefValid = true;
+          parsedPref = pp;
+        }
+      } catch (_) { prefValid = false; }
+    }
+
+    // v2.7.8 P0: Fail-closed identity & schema validation across state.home <-> pref.homes
+    let identityValid = true;
+    let identityError = '';
+    const guardianPinHomeIds = [];
+    const childPairedHomeIds = [];
+    const VALID_ROLES = new Set(['parent', 'child']);
+
+    const validateHomePrefEntry = (hid, hp, requiredForStateHome) => {
+      if (!_isPlainObj(hp)) {
+        identityValid = false;
+        identityError = identityError || `missing_or_invalid_home_pref:${hid}`;
+        return;
+      }
+      if (hp.deviceRole !== undefined && hp.deviceRole !== '' && !VALID_ROLES.has(hp.deviceRole)) {
+        identityValid = false;
+        identityError = identityError || `unknown_device_role:${hid}`;
+        return;
+      }
+      const hasVerifier = Boolean((hp.parentPinHash && String(hp.parentPinHash).trim()) || (hp.parentPin && String(hp.parentPin).trim()));
+      if (hp.hasParentPin === true && !hasVerifier) {
+        identityValid = false;
+        identityError = identityError || `missing_pin_verifier:${hid}`;
+        return;
+      }
+      const hasIdentityMarkers = (
+        'deviceRole' in hp ||
+        'fromPairCode' in hp ||
+        'hasParentPin' in hp ||
+        'parentPinHash' in hp ||
+        'parentPin' in hp
+      );
+      if (requiredForStateHome && !hasIdentityMarkers) {
+        identityValid = false;
+        identityError = identityError || `stripped_home_identity:${hid}`;
+        return;
+      }
+      const isChild = hp.deviceRole === 'child' || Boolean(hp.fromPairCode && !hasVerifier);
+      if (isChild) {
+        if (!childPairedHomeIds.includes(hid)) childPairedHomeIds.push(hid);
+      } else if (hasVerifier) {
+        if (!guardianPinHomeIds.includes(hid)) guardianPinHomeIds.push(hid);
+      } else if (requiredForStateHome) {
+        // Genuine legacy PIN-less local parent home only: not paired, not synced, not flagged hasParentPin, role parent/unset
+        const isGenuineLegacyLocal = Boolean(
+          !hp.fromPairCode &&
+          !hp.hasParentPin &&
+          !(hp.scriptUrl && String(hp.scriptUrl).trim()) &&
+          (!hp.deviceRole || hp.deviceRole === 'parent') &&
+          hasIdentityMarkers
+        );
+        if (!isGenuineLegacyLocal) {
+          identityValid = false;
+          identityError = identityError || `unverified_pinless_home:${hid}`;
+        }
+      }
+    };
+
+    if (nonDemoHomeIds.length > 0) {
+      if (!parsedPref || !_isPlainObj(parsedPref.homes)) {
+        identityValid = false;
+        identityError = 'missing_pref_homes_map';
+      } else {
+        nonDemoHomeIds.forEach((hid) => {
+          validateHomePrefEntry(hid, parsedPref.homes[hid], true);
+        });
+      }
+    }
+    if (parsedPref && parsedPref.homes !== undefined) {
+      if (!_isPlainObj(parsedPref.homes)) {
+        identityValid = false;
+        identityError = identityError || 'invalid_pref_homes_schema';
+      } else {
+        Object.keys(parsedPref.homes).forEach((hid) => {
+          if (!nonDemoHomeIds.includes(hid)) {
+            validateHomePrefEntry(hid, parsedPref.homes[hid], false);
+          }
+        });
+      }
+    }
+
+    const lockedHid = parsedPref && parsedPref.lockedHomeId ? String(parsedPref.lockedHomeId) : '';
+    const lockedIsChild = Boolean(lockedHid && childPairedHomeIds.includes(lockedHid));
+    const isChildOnlyDevice = Boolean(lockedIsChild || (childPairedHomeIds.length > 0 && guardianPinHomeIds.length === 0));
+    const requiresGuardianPin = Boolean(!isChildOnlyDevice && guardianPinHomeIds.length > 0);
+    const pinLockKey = guardianPinHomeIds[0] || 'recovery_global';
+    const pinLockRemainingSec = requiresGuardianPin ? getPinLockRemainingSec(pinLockKey) : 0;
+
+    let journalCorrupted = false;
+    if (rawTx) {
+      try {
+        const pj = JSON.parse(rawTx);
+        journalCorrupted = !_validateTxJournalObject(pj).valid;
+      } catch (_) { journalCorrupted = true; }
+    }
+    const validJournalNeedsRetry = Boolean(rawTx && !journalCorrupted);
+
+    const canRecoverVerifiedState = Boolean(stateValid && queueValid && prefValid && identityValid);
+    return {
+      ok: true,
+      readFailed: false,
+      journalPresent: Boolean(rawTx),
+      journalCorrupted,
+      validJournalNeedsRetry,
+      stateValid,
+      queueValid,
+      prefValid,
+      identityValid,
+      identityError,
+      canRecoverVerifiedState,
+      requiresGuardianPin,
+      isChildOnlyDevice,
+      guardianPinHomeIds,
+      pinLockRemainingSec,
+      backupExported: Boolean(storageHealth.backupExported),
+      summary
+    };
+  }
+
+  function _verifyGuardianPinAgainstRawPref(rawPrefStr, enteredPin) {
+    const clean = String(enteredPin || '').trim();
+    if (!clean || !rawPrefStr) return false;
+    try {
+      const pp = JSON.parse(rawPrefStr);
+      if (!pp || !_isPlainObj(pp.homes)) return false;
+      const hids = Object.keys(pp.homes);
+      for (let i = 0; i < hids.length; i++) {
+        const hid = hids[i];
+        const hp = pp.homes[hid];
+        if (!_isPlainObj(hp)) continue;
+        const hasVerifier = Boolean((hp.parentPinHash && String(hp.parentPinHash).trim()) || (hp.parentPin && String(hp.parentPin).trim()));
+        const isChild = hp.deviceRole === 'child' || Boolean(hp.fromPairCode && !hasVerifier);
+        if (isChild) continue;
+        if (hp.parentPinHash && hp.parentPinHash === hashSecret(hid, clean)) return true;
+        if (hp.parentPin && String(hp.parentPin) === clean) return true;
+      }
+    } catch (_) { return false; }
+    return false;
+  }
+
+  const BACKUP_REDACT_MAX_DEPTH = 12;
+  const BACKUP_SECRET_KEYS = new Set([
+    'parentpinhash', 'parentpin', 'recoverycodehash', 'recoverycode',
+    'pinhash', 'pin_hash', 'recovery_code', 'recovery_hash', 'parent_pin_hash', 'parent_pin'
+  ]);
+  const BACKUP_SECRET_TEXT_RE = /(parentPinHash|parentPin|recoveryCodeHash|recoveryCode|pinHash|pin_hash|recovery_code|recovery_hash|parent_pin_hash|parent_pin)/i;
+
+  function _recordBackupExclusion(stats, reason) {
+    if (!stats) return;
+    stats.excludedCount = (stats.excludedCount || 0) + 1;
+    if (!Array.isArray(stats.excludedReasons)) stats.excludedReasons = [];
+    if (reason && stats.excludedReasons.indexOf(reason) === -1) {
+      stats.excludedReasons.push(reason);
+    }
+  }
+
+  function _deepRedactSecretsForBackup(value, depth, stats, keyHint) {
+    const d = depth || 0;
+    const isPrefKey = Boolean(keyHint && /pref/i.test(String(keyHint)));
+    if (value === null || value === undefined) return value;
+
+    // v2.7.11 P0: Fail-closed when recursion depth exceeds verified limit; never emit raw unverified sub-values.
+    if (d > BACKUP_REDACT_MAX_DEPTH) {
+      _recordBackupExclusion(stats, 'max_depth_exceeded');
+      return '[EXCLUDED_MAX_DEPTH]';
+    }
+
+    // Uniform string handling for root, object property values, AND array elements (including nested JSON strings).
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsedNested = JSON.parse(value);
+          return JSON.stringify(_deepRedactSecretsForBackup(parsedNested, d + 1, stats, ''));
+        } catch (_) {
+          _recordBackupExclusion(stats, isPrefKey ? 'unparseable_pref' : 'unparseable_json_string');
+          return isPrefKey ? '[EXCLUDED_UNPARSEABLE_PREF]' : '[EXCLUDED_UNPARSEABLE_JSON]';
+        }
+      }
+      if (isPrefKey && trimmed.length > 0) {
+        _recordBackupExclusion(stats, 'unparseable_pref');
+        return '[EXCLUDED_UNPARSEABLE_PREF]';
+      }
+      if (BACKUP_SECRET_TEXT_RE.test(value)) {
+        _recordBackupExclusion(stats, 'unverified_secret_like_string');
+        return '[EXCLUDED_UNVERIFIED_STRING]';
+      }
+      return value;
+    }
+
+    if (Array.isArray(value)) {
+      return value.map((item) => _deepRedactSecretsForBackup(item, d + 1, stats, ''));
+    }
+
+    if (typeof value === 'object') {
+      const out = {};
+      Object.keys(value).forEach((k) => {
+        if (BACKUP_SECRET_KEYS.has(String(k).trim().toLowerCase())) {
+          if (stats) stats.redactedCount = (stats.redactedCount || 0) + 1;
+          out[k] = value[k] ? '[REDACTED]' : value[k];
+          return;
+        }
+        out[k] = _deepRedactSecretsForBackup(value[k], d + 1, stats, k);
+      });
+      return out;
+    }
+
+    return value;
+  }
+
+  function exportRawCorruptedBackup(opts) {
+    // v2.7.11 P0:
+    // 1) Fail-closed on child-paired devices, healthy non-corrupted state, OR identity/pref verification failure.
+    // 2) Enforce Guardian PIN (+ persistent rate limit) when PIN exists; never mutate localStorage on failure.
+    // 3) Recursively redact all nested secrets across objects, array elements, and nested JSON-serialized strings.
+    // 4) Never emit raw unverified sub-values (max depth exceeded or unparseable JSON/pref/txJournal); exclude safely and report exclusion flags/notice while keeping localStorage 100% byte-identical.
+    const info = inspectCorruptedRecovery();
+    if (!info || !info.ok || !info.identityValid || !info.prefValid) return '';
+    if (info.isChildOnlyDevice) return '';
+    if (localPref && _isPlainObj(localPref.homes)) {
+      const anyChild = Object.keys(localPref.homes).some((hid) => isChildPairedDevice(hid));
+      const anyGuardian = Object.keys(localPref.homes).some((hid) => !isChildPairedDevice(hid) && hasParentPin(hid));
+      if (anyChild && !anyGuardian) return '';
+    }
+    const isCorruptedOrLocked = Boolean(
+      isStorageWriteLocked() ||
+      storageHealth.txRecoveryLocked ||
+      storageHealth.loadCorrupted ||
+      storageHealth.corruptedKeys.length > 0 ||
+      info.journalPresent
+    );
+    if (!isCorruptedOrLocked) return '';
+
+    let rawState = '', rawQueue = '', rawPref = '', rawTx = '';
+    try { rawState = global.localStorage.getItem(STORAGE_KEY) || ''; } catch (_) {}
+    try { rawQueue = global.localStorage.getItem(QUEUE_KEY) || ''; } catch (_) {}
+    try { rawPref = global.localStorage.getItem(LOCAL_PREF_KEY) || ''; } catch (_) {}
+    try { rawTx = global.localStorage.getItem(TX_JOURNAL_KEY) || ''; } catch (_) {}
+
+    if (info.requiresGuardianPin) {
+      const pinLockKey = info.guardianPinHomeIds[0] || 'recovery_global';
+      if (getPinLockRemainingSec(pinLockKey) > 0) return '';
+      const pin = (opts && typeof opts === 'object') ? opts.pin : (typeof opts === 'string' ? opts : '');
+      if (!pin || !_verifyGuardianPinAgainstRawPref(rawPref, pin)) {
+        if (pin) recordPinFailure(pinLockKey);
+        return '';
+      }
+      resetPinFailures(pinLockKey);
+    }
+
+    storageHealth.backupExported = true;
+    const redactStats = { redactedCount: 0, excludedCount: 0, excludedReasons: [] };
+    let redactedPref = '';
+    const prefSource = rawPref || storageHealth.rawBackups.pref || '';
+    if (prefSource) {
+      try {
+        redactedPref = JSON.stringify(_deepRedactSecretsForBackup(JSON.parse(prefSource), 0, redactStats, ''));
+      } catch (_) {
+        _recordBackupExclusion(redactStats, 'unparseable_pref');
+        redactedPref = '[EXCLUDED_UNPARSEABLE_PREF]';
+      }
+    }
+
+    const txSource = rawTx || storageHealth.rawCorruptedJournal || '';
+    let redactedTx = '';
+    let txJournalExcluded = false;
+    let txJournalNotice = '';
+    if (txSource) {
+      try {
+        const parsedTx = JSON.parse(txSource);
+        redactedTx = JSON.stringify(_deepRedactSecretsForBackup(parsedTx, 0, redactStats, ''));
+      } catch (_) {
+        _recordBackupExclusion(redactStats, 'unparseable_tx_journal');
+        redactedTx = '';
+        txJournalExcluded = true;
+        txJournalNotice = '파싱할 수 없는 손상 저널 원문은 민감정보 보호를 위해 내보내기에서 제외되었으며, 기기 로컬 저장소에 원본 그대로 보존됩니다.';
+      }
+    }
+
+    const unverifiedSubvaluesExcluded = redactStats.excludedCount > 0;
+    const excludedSubvalueCount = redactStats.excludedCount;
+    const excludedSubvalueReasons = redactStats.excludedReasons.slice();
+    const excludedSubvalueNotice = unverifiedSubvaluesExcluded
+      ? '깊이 제한 초과 또는 파싱 불가 등으로 민감정보 포함 여부를 완전히 검증할 수 없는 일부 하위 값은 보호를 위해 내보내기에서 제외되었으며, 기기 로컬 저장소 원본은 변경되지 않았습니다.'
+      : '';
+    if (!txJournalNotice && unverifiedSubvaluesExcluded) {
+      txJournalNotice = excludedSubvalueNotice;
+    }
+
+    return JSON.stringify({
+      exported_at: new Date().toISOString(),
+      corruptedKeys: storageHealth.corruptedKeys.slice(),
+      txRecoveryLocked: Boolean(storageHealth.txRecoveryLocked),
+      secretsRedacted: true,
+      unverifiedSubvaluesExcluded,
+      excludedSubvalueCount,
+      excludedSubvalueReasons,
+      excludedSubvalueNotice,
+      txJournalExcluded,
+      txJournalNotice,
+      raw: {
+        state: rawState || storageHealth.rawBackups.state || '',
+        queue: rawQueue || storageHealth.rawBackups.queue || '',
+        pref: redactedPref,
+        txJournal: redactedTx
+      }
+    }, null, 2);
+  }
+
+  function clearCorruptedLock(opts) {
+    // v2.7.8 P0:
+    // 1) Never overwrite intact state/queue/pref with empty memory.
+    // 2) If TX_JOURNAL_KEY is a VALID recovery-failed journal, NEVER delete it directly; run retryPendingTxRecovery() instead.
+    // 3) Fail-closed on any missing/stripped/unknown pref identity or schema defect.
+    // 4) Block child-paired devices and enforce Guardian PIN + persistent rate-limit backoff.
+    const info = inspectCorruptedRecovery();
+    if (!info.ok || !info.canRecoverVerifiedState || !info.identityValid) {
+      return false;
+    }
+    if (info.validJournalNeedsRetry) {
+      return retryPendingTxRecovery();
+    }
+    if (info.isChildOnlyDevice) {
+      return false;
+    }
+    if (info.requiresGuardianPin) {
+      const pinLockKey = info.guardianPinHomeIds[0] || 'recovery_global';
+      if (getPinLockRemainingSec(pinLockKey) > 0) {
+        return false;
+      }
+      const pin = (opts && typeof opts === 'object') ? opts.pin : (typeof opts === 'string' ? opts : '');
+      let rawPref = null;
+      try { rawPref = global.localStorage.getItem(LOCAL_PREF_KEY); } catch (_) { return false; }
+      if (!_verifyGuardianPinAgainstRawPref(rawPref, pin)) {
+        recordPinFailure(pinLockKey);
+        return false;
+      }
+      resetPinFailures(pinLockKey);
+    }
+    try {
+      if (info.journalPresent) {
+        global.localStorage.removeItem(TX_JOURNAL_KEY);
+      }
+    } catch (_) {
+      return false;
+    }
+    load();
+    return Boolean(!isStorageWriteLocked() && !storageHealth.txRecoveryLocked && !storageHealth.loadCorrupted);
   }
 
   // ---- Persistent PIN Auth & Rate-Limit Helpers (survives reload / new tab) ----
@@ -611,6 +1321,7 @@
   }
   function restoreHiddenKids(homeId) {
     if (isStorageWriteLocked()) return false;
+    if (isChildPairedDevice(homeId)) return false;
     const hp = getHomePref(homeId);
     if (!hp) return false;
     const previous = hp.hiddenKidIds;
@@ -799,15 +1510,41 @@
     return pref.homes[homeId];
   }
 
+  const PROTECTED_HOME_PREF_KEYS = new Set([
+    'deviceRole', 'fromPairCode', 'parentPinHash', 'parentPin',
+    'hasParentPin', 'recoveryCodeHash', 'recoveryCode', 'pinSetupAllowed'
+  ]);
+
   function updateLocalPref(patch) {
-    localPref = Object.assign(getLocalPref(), patch);
+    const safePatch = {};
+    if (patch && typeof patch === 'object') {
+      Object.keys(patch).forEach((k) => {
+        if (k === 'homes') return;
+        safePatch[k] = patch[k];
+      });
+    }
+    localPref = Object.assign(getLocalPref(), safePatch);
     saveLocalOnly();
     return localPref;
   }
 
+  function _updateHomePrefInternal(homeId, patch) {
+    const hp = getHomePref(homeId);
+    if (patch && typeof patch === 'object') Object.assign(hp, patch);
+    saveLocalOnly();
+    return hp;
+  }
+
   function updateHomePref(homeId, patch) {
     const hp = getHomePref(homeId);
-    Object.assign(hp, patch);
+    if (patch && typeof patch === 'object') {
+      const safePatch = {};
+      Object.keys(patch).forEach((k) => {
+        if (PROTECTED_HOME_PREF_KEYS.has(k)) return;
+        safePatch[k] = patch[k];
+      });
+      Object.assign(hp, safePatch);
+    }
     saveLocalOnly();
     return hp;
   }
@@ -820,12 +1557,61 @@
     return getHomeKids(homeId).filter((kid) => !hidden.has(kid.id));
   }
 
+  let _internalAutomatedMissionSave = false;
+
+  function clearMissionWeeklyAdjMeta(m) {
+    if (!m || typeof m !== 'object') return;
+    m.paused_by_weekly_adj = false;
+    m.paused_by_weekly_adj_id = '';
+    m.paused_by_weekly_adj_week = '';
+    m.paused_by_weekly_adj_rank_ms = 0;
+    m.paused_by_weekly_adj_at = '';
+  }
+
   function save(changedRecords, homeId) {
     if (isStorageWriteLocked()) {
       return saveLocalOnly();
     }
-    if (Array.isArray(changedRecords) && changedRecords.length) {
-      changedRecords.forEach((entry) => {
+    const effectiveChanged = Array.isArray(changedRecords) ? changedRecords.slice() : [];
+    // P1 (v2.7.10): Track manual parent edits/toggles/deletions on missions so losing weekly-adj reconciliation never overrides parent intent
+    if (!_internalAutomatedMissionSave && effectiveChanged.length) {
+      const queuedKidIds = new Set(
+        effectiveChanged.filter((e) => e && e.table === 'kid' && e.row && e.row.id).map((e) => e.row.id)
+      );
+      effectiveChanged.forEach((entry) => {
+        if (!entry || entry.table !== 'mission' || !entry.row || !entry.row.id) return;
+        const mRow = entry.row;
+        clearMissionWeeklyAdjMeta(mRow);
+        const liveM = state.mission.find((x) => x.id === mRow.id);
+        if (liveM && liveM !== mRow) clearMissionWeeklyAdjMeta(liveM);
+        const kidId = mRow.kid_id;
+        if (!kidId) return;
+        const kid = getKid(kidId);
+        if (!kid) return;
+        const s90 = getKidSeason90State(kidId);
+        const hasS90Tracking = Boolean(
+          s90 && (s90.optedIn || s90.activePreset || (s90.weeklyAdjEffects && Object.keys(s90.weeklyAdjEffects).length > 0))
+        );
+        if (!hasS90Tracking) return;
+        if (!s90.manualMissionEdits || typeof s90.manualMissionEdits !== 'object') s90.manualMissionEdits = {};
+        const editIso = String(mRow.updated_at || new Date().toISOString());
+        s90.manualMissionEdits[mRow.id] = {
+          active: Boolean(mRow.active),
+          deleted: Boolean(mRow.deleted),
+          updatedAt: editIso
+        };
+        writeKidSeason90StateInMemory(kidId, s90);
+        if (!queuedKidIds.has(kidId)) {
+          queuedKidIds.add(kidId);
+          effectiveChanged.push({ table: 'kid', row: kid });
+        }
+      });
+    }
+    const prevQueueSnap = effectiveChanged.length
+      ? JSON.parse(JSON.stringify(queue))
+      : null;
+    if (effectiveChanged.length) {
+      effectiveChanged.forEach((entry) => {
         if (!entry || !entry.table || !entry.row || !entry.row.id) return;
         const hid = homeId || entry.row.home_id || (entry.table === 'home' ? entry.row.id : '');
         if (!hid) return;
@@ -839,6 +1625,9 @@
       });
     }
     const ok = saveLocalOnly();
+    if (!ok && prevQueueSnap) {
+      queue = prevQueueSnap;
+    }
     if (ok && homeId && canSync(homeId)) {
       setTimeout(() => { sync(homeId).catch(() => {}); }, 150);
     }
@@ -883,7 +1672,8 @@
       changed.push({ table: 'week', row: wk });
     }
 
-    save(changed, homeId);
+    _internalAutomatedMissionSave = true;
+    try { save(changed, homeId); } finally { _internalAutomatedMissionSave = false; }
     return kidRow;
   }
 
@@ -920,7 +1710,9 @@
 
     const prefPatch = {
       deviceName: `${homeName} 기기`,
+      deviceRole: 'parent',
       parentPin: '',
+      hasParentPin: false,
       fromPairCode: false
     };
     const pinStr = String(opts.parentPin || '').trim();
@@ -935,7 +1727,7 @@
       prefPatch.pinSetupAllowed = true;
     }
     if (recStr) prefPatch.recoveryCodeHash = hashSecret(homeId, recStr);
-    updateHomePref(homeId, prefPatch);
+    _updateHomePrefInternal(homeId, prefPatch);
 
     save([{ table: 'home', row: homeRow }, { table: 'week', row: wkRow }, ...defaultRewards], homeId);
 
@@ -1140,8 +1932,28 @@
         if (inTs > exTs || (inTs === exTs && inDel && !exDel) || (inTs === exTs && inDel === exDel)) {
           const nextRow = Object.assign({}, existing, row);
           nextRow.deleted = hasInDel ? inDel : exDel;
-          if (nextRow.deleted && table === 'mission') nextRow.active = false;
+          if (table === 'mission') {
+            if (nextRow.deleted) nextRow.active = false;
+            if (nextRow.active || nextRow.deleted) {
+              clearMissionWeeklyAdjMeta(nextRow);
+            } else if (inTs > exTs && !Object.prototype.hasOwnProperty.call(row, 'paused_by_weekly_adj')) {
+              // Incoming newer row (e.g. via Sheets) did not carry legacy local pause provenance; clear stale local flags
+              clearMissionWeeklyAdjMeta(nextRow);
+            }
+          }
           list[idx] = nextRow;
+          merged++;
+        }
+        return;
+      }
+      if (table === 'kid') {
+        const newerIsIncoming = (row.updated_at || '') >= (existing.updated_at || '');
+        const mergedKid = newerIsIncoming ? Object.assign({}, existing, row) : Object.assign({}, row, existing);
+        const ledgerPurchased = getKidLedgerPurchasedSkus(existing.id || row.id);
+        const mergedAv = mergeSeason90AvatarStates(existing.avatar_state, row.avatar_state, newerIsIncoming, ledgerPurchased);
+        if (mergedAv !== null) mergedKid.avatar_state = mergedAv;
+        if (newerIsIncoming || mergedAv !== existing.avatar_state) {
+          list[idx] = mergedKid;
           merged++;
         }
         return;
@@ -1150,7 +1962,173 @@
         list[idx] = Object.assign({}, existing, row); merged++;
       }
     });
+    if (table === 'kid' || table === 'mission') {
+      reconcileWeeklyAdjustmentMissions(homeId);
+    }
     return merged;
+  }
+
+  function compareWeeklyAdjRank(a, b) {
+    if (!a && !b) return 0;
+    if (a && !b) return 1;
+    if (!a && b) return -1;
+    const aWeek = String(a.week || '');
+    const bWeek = String(b.week || '');
+    if (aWeek !== bWeek) return aWeek > bWeek ? 1 : -1;
+    const aMs = Number(a.scheduledAtMs) || 0;
+    const bMs = Number(b.scheduledAtMs) || 0;
+    if (aMs !== bMs) return aMs > bMs ? 1 : -1;
+    const aId = String(a.id || '');
+    const bId = String(b.id || '');
+    if (aId !== bId) return aId > bId ? 1 : -1;
+    return 0;
+  }
+
+  // P1 (v2.7.10): Reconcile mission active state against the winning kid lastWeeklyAdjustment so a losing
+  // '가볍게' pause on another device never leaves active missions dropped from 3 -> 2, while preserving
+  // both-'가볍게' control groups and any subsequent manual parent edits or deletions.
+  function reconcileWeeklyAdjustmentMissions(homeId) {
+    const kids = Array.isArray(state.kid)
+      ? (homeId ? state.kid.filter((k) => k && k.home_id === homeId) : state.kid)
+      : [];
+    let totalReverted = 0;
+    kids.forEach((kid) => {
+      if (!kid || !kid.id) return;
+      const s90 = getKidSeason90State(kid.id);
+      const winAdj = s90 && s90.activePreset && s90.activePreset.lastWeeklyAdjustment;
+      if (!winAdj || typeof winAdj !== 'object' || !winAdj.effectiveWeekStart) return;
+      const winRank = {
+        week: String(winAdj.effectiveWeekStart || ''),
+        scheduledAtMs: Number(winAdj.scheduledAtMs) || Date.parse(winAdj.scheduledAt || '') || 0,
+        id: String(winAdj.id || '')
+      };
+      const effects = (s90.weeklyAdjEffects && typeof s90.weeklyAdjEffects === 'object') ? s90.weeklyAdjEffects : {};
+      const manualEdits = (s90.manualMissionEdits && typeof s90.manualMissionEdits === 'object') ? s90.manualMissionEdits : {};
+      const kidMissions = state.mission.filter((m) => m && m.kid_id === kid.id);
+      let kidReverted = 0;
+
+      kidMissions.forEach((m) => {
+        if (m.deleted || m.active) return;
+        let pId = '';
+        let pRank = null;
+        let pAt = '';
+
+        // Provenance Check A: direct mission-row weekly-adjustment metadata
+        if (m.paused_by_weekly_adj && m.paused_by_weekly_adj_id) {
+          pId = String(m.paused_by_weekly_adj_id);
+          const eff = effects[pId] || null;
+          pRank = eff ? {
+            week: String(eff.effectiveWeekStart || m.paused_by_weekly_adj_week || ''),
+            scheduledAtMs: Number(eff.scheduledAtMs) || Number(m.paused_by_weekly_adj_rank_ms) || 0,
+            id: pId
+          } : {
+            week: String(m.paused_by_weekly_adj_week || ''),
+            scheduledAtMs: Number(m.paused_by_weekly_adj_rank_ms) || 0,
+            id: pId
+          };
+          pAt = String(m.paused_by_weekly_adj_at || (eff && eff.appliedAt) || '');
+        } else {
+          // Provenance Check B: Sheets/Code.gs fallback via kid.avatar_state.season90.weeklyAdjEffects
+          const mUpd = String(m.updated_at || '');
+          const matchedEff = Object.values(effects).find((eff) => (
+            eff && eff.action === 'pause' && eff.targetMissionId === m.id &&
+            eff.appliedAt && mUpd && String(eff.appliedAt) === mUpd
+          ));
+          if (matchedEff) {
+            pId = String(matchedEff.id || '');
+            pRank = {
+              week: String(matchedEff.effectiveWeekStart || ''),
+              scheduledAtMs: Number(matchedEff.scheduledAtMs) || 0,
+              id: pId
+            };
+            pAt = String(matchedEff.appliedAt || '');
+          }
+        }
+
+        if (!pId || !pRank) return;
+        if (pId === winRank.id) return;
+        if (compareWeeklyAdjRank(winRank, pRank) <= 0) return;
+
+        // Control group: if the winning adjustment ALSO chose '가볍게' targeting this exact mission, keep it paused
+        if (winAdj.choice === '가볍게' && winAdj.targetMissionId && winAdj.targetMissionId === m.id) {
+          m.paused_by_weekly_adj = true;
+          m.paused_by_weekly_adj_id = winRank.id;
+          m.paused_by_weekly_adj_week = winRank.week;
+          m.paused_by_weekly_adj_rank_ms = winRank.scheduledAtMs;
+          return;
+        }
+
+        // Preserve any subsequent manual parent edit or deletion
+        const mTs = Date.parse(m.updated_at || '') || 0;
+        const pAtTs = Date.parse(pAt || '') || 0;
+        if (pAtTs > 0 && mTs > pAtTs) return;
+        const man = manualEdits[m.id];
+        if (man && (man.deleted || man.active === false)) {
+          const manTs = Date.parse(man.updatedAt || '') || 0;
+          if ((pAtTs > 0 && manTs >= pAtTs) || (pRank.scheduledAtMs > 0 && manTs >= pRank.scheduledAtMs)) {
+            return;
+          }
+        }
+
+        // Revert ONLY the losing weekly adjustment's pause effect deterministically
+        m.active = true;
+        clearMissionWeeklyAdjMeta(m);
+        const baseTs = Math.max(mTs, Date.parse(winAdj.appliedAt || '') || 0);
+        m.updated_at = baseTs > 0 ? new Date(baseTs + 1).toISOString() : new Date().toISOString();
+        kidReverted++;
+        totalReverted++;
+      });
+
+      if (kidReverted > 0 && s90.activePreset) {
+        const activeReqCount = state.mission.filter((x) => x.kid_id === kid.id && x.active && !x.deleted && x.required).length;
+        if (activeReqCount > 0) {
+          const prevReq = Number(s90.activePreset.requiredMissionsPerDay) || activeReqCount;
+          let nextReq = prevReq;
+          if (winAdj.choice === '가볍게') {
+            nextReq = Math.min(prevReq, activeReqCount);
+          } else if (s90.activePreset.originalRequiredMissionsPerDay) {
+            nextReq = Math.min(Number(s90.activePreset.originalRequiredMissionsPerDay), activeReqCount);
+          } else if (prevReq < activeReqCount) {
+            nextReq = activeReqCount;
+          }
+          if (nextReq !== prevReq) {
+            s90.activePreset.requiredMissionsPerDay = nextReq;
+            writeKidSeason90StateInMemory(kid.id, s90);
+          }
+        }
+      }
+    });
+    return totalReverted;
+  }
+
+  function canonicalJsonForCompare(val) {
+    if (val === null || val === undefined) return 'null';
+    if (typeof val !== 'object') return JSON.stringify(val);
+    if (Array.isArray(val)) return '[' + val.map((item) => canonicalJsonForCompare(item)).join(',') + ']';
+    const keys = Object.keys(val).sort();
+    return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJsonForCompare(val[k])).join(',') + '}';
+  }
+
+  function areAvatarStatesEquivalent(a, b) {
+    if (String(a || '') === String(b || '')) return true;
+    try {
+      const pa = typeof a === 'string' ? (a ? JSON.parse(a) : null) : (a || null);
+      const pb = typeof b === 'string' ? (b ? JSON.parse(b) : null) : (b || null);
+      return canonicalJsonForCompare(pa) === canonicalJsonForCompare(pb);
+    } catch (_) {
+      return String(a || '') === String(b || '');
+    }
+  }
+
+  function normalizeSheetBool(v) {
+    return v === true || v === 'TRUE' || v === 'true';
+  }
+
+  function bumpIsoAfter(localIso, remoteIso) {
+    const locMs = Date.parse(localIso || '') || 0;
+    const remMs = Date.parse(remoteIso || '') || 0;
+    const baseMs = Math.max(locMs, remMs);
+    return baseMs > 0 ? new Date(baseMs + 1).toISOString() : new Date().toISOString();
   }
 
   async function sync(homeId) {
@@ -1164,38 +2142,130 @@
     const code = hp.familyCode.trim();
 
     try {
-      const homeQueue = queue.filter((q) => q.home_id === homeId);
-      if (homeQueue.length > 0) {
-        const pushRes = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({
-            action: 'push', home_id: homeId, code,
-            device: hp.deviceName || '우리 집 기기',
-            items: homeQueue.map((b) => ({ table: b.table, row: b.row }))
-          })
-        });
-        if (!pushRes.ok) throw new Error(`push HTTP ${pushRes.status}`);
-        const pushJson = await pushRes.json();
-        if (!pushJson.ok) throw new Error(pushJson.error || 'push failed');
-        const sentIds = new Set(homeQueue.map((b) => b.queue_id));
-        queue = queue.filter((q) => !sentIds.has(q.queue_id));
-      }
-
-      // Compatible full pull avoids missing slow-clock or offline-delayed records on both legacy and updated Apps Script
+      // P1 (v2.7.12): Pull-Merge-Push ensures offline/stale devices merge against live Code.gs state first
+      // so a losing kid/mission row never overwrites a winning remote row before merging, and any post-merge
+      // reconciled kid/mission state converges back onto Code.gs cleanly without changing Code.gs.
       const pullUrl = `${url}${url.includes('?') ? '&' : '?'}action=pull&home_id=${encodeURIComponent(homeId)}&code=${encodeURIComponent(code)}`;
       const pullRes = await fetch(pullUrl, { method: 'GET' });
       if (!pullRes.ok) throw new Error(`pull HTTP ${pullRes.status}`);
       const pullJson = await pullRes.json();
       if (!pullJson.ok) throw new Error(pullJson.error || 'pull failed');
 
+      const remoteByTable = {};
+      const syncTables = ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'];
       if (pullJson.data && typeof pullJson.data === 'object') {
-        ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
-          if (Array.isArray(pullJson.data[t])) mergeRecords(t, pullJson.data[t], homeId);
+        syncTables.forEach((t) => {
+          const rows = Array.isArray(pullJson.data[t]) ? pullJson.data[t] : [];
+          const map = new Map();
+          rows.forEach((r) => {
+            if (!r || !r.id) return;
+            const owner = t === 'home' ? r.id : r.home_id;
+            if (homeId && owner !== homeId) return;
+            map.set(r.id, r);
+          });
+          remoteByTable[t] = map;
+          if (rows.length) mergeRecords(t, rows, homeId);
         });
+        reconcileWeeklyAdjustmentMissions(homeId);
       }
 
-      hp.lastSyncAt = pullJson.serverTime || new Date().toISOString();
+      const homeQueue = queue.filter((q) => q.home_id === homeId);
+      const pushItems = [];
+      const pushKeyIdx = new Map();
+      const upsertPushItem = (table, row) => {
+        if (!table || !row || !row.id) return;
+        const cloned = JSON.parse(JSON.stringify(row));
+        if (table === 'coin') {
+          pushItems.push({ table, row: cloned });
+          return;
+        }
+        const key = `${table}:${row.id}`;
+        if (pushKeyIdx.has(key)) {
+          pushItems[pushKeyIdx.get(key)] = { table, row: cloned };
+        } else {
+          pushKeyIdx.set(key, pushItems.length);
+          pushItems.push({ table, row: cloned });
+        }
+      };
+
+      // 1) Refresh queued items from post-merge local state so stale pre-pull snapshots are never pushed
+      homeQueue.forEach((b) => {
+        if (!b || !b.table || !b.row || !b.row.id) return;
+        if (b.table === 'coin') {
+          upsertPushItem(b.table, b.row);
+          return;
+        }
+        const liveList = Array.isArray(state[b.table]) ? state[b.table] : [];
+        const liveRow = liveList.find((x) => x && x.id === b.row.id);
+        const targetRow = liveRow || b.row;
+        const remMap = remoteByTable[b.table];
+        const remRow = remMap ? remMap.get(targetRow.id) : null;
+        if (b.table === 'kid' && remRow && !areAvatarStatesEquivalent(targetRow.avatar_state, remRow.avatar_state)) {
+          if (String(targetRow.updated_at || '') <= String(remRow.updated_at || '')) {
+            targetRow.updated_at = bumpIsoAfter(targetRow.updated_at, remRow.updated_at);
+          }
+        } else if (b.table === 'mission' && remRow) {
+          const remActive = normalizeSheetBool(remRow.active);
+          const remDeleted = normalizeSheetBool(remRow.deleted);
+          if (Boolean(targetRow.active) !== remActive || Boolean(targetRow.deleted) !== remDeleted) {
+            if (String(targetRow.updated_at || '') <= String(remRow.updated_at || '')) {
+              targetRow.updated_at = bumpIsoAfter(targetRow.updated_at, remRow.updated_at);
+            }
+          }
+        }
+        upsertPushItem(b.table, targetRow);
+      });
+
+      // 2) Propagate post-merge converged kid/mission rows back to Code.gs whenever local merged state
+      //    diverges from the server row (e.g. merged weeklyAdjEffects/winning goal or reconciled mission.active)
+      const remKids = remoteByTable.kid || new Map();
+      (Array.isArray(state.kid) ? state.kid : []).forEach((k) => {
+        if (!k || !k.id || k.home_id !== homeId) return;
+        const remK = remKids.get(k.id);
+        if (!remK) return;
+        if (!areAvatarStatesEquivalent(k.avatar_state, remK.avatar_state)) {
+          if (String(k.updated_at || '') <= String(remK.updated_at || '')) {
+            k.updated_at = bumpIsoAfter(k.updated_at, remK.updated_at);
+          }
+          upsertPushItem('kid', k);
+        }
+      });
+
+      const remMissions = remoteByTable.mission || new Map();
+      (Array.isArray(state.mission) ? state.mission : []).forEach((m) => {
+        if (!m || !m.id || m.home_id !== homeId) return;
+        const remM = remMissions.get(m.id);
+        if (!remM) return;
+        const remActive = normalizeSheetBool(remM.active);
+        const remDeleted = normalizeSheetBool(remM.deleted);
+        if (Boolean(m.active) !== remActive || Boolean(m.deleted) !== remDeleted) {
+          if (String(m.updated_at || '') <= String(remM.updated_at || '')) {
+            m.updated_at = bumpIsoAfter(m.updated_at, remM.updated_at);
+          }
+          upsertPushItem('mission', m);
+        }
+      });
+
+      let syncServerTime = pullJson.serverTime || '';
+      if (pushItems.length > 0) {
+        const pushRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'push', home_id: homeId, code,
+            device: hp.deviceName || '우리 집 기기',
+            items: pushItems
+          })
+        });
+        if (!pushRes.ok) throw new Error(`push HTTP ${pushRes.status}`);
+        const pushJson = await pushRes.json();
+        if (!pushJson.ok) throw new Error(pushJson.error || 'push failed');
+        if (pushJson.serverTime) syncServerTime = pushJson.serverTime;
+        const sentIds = new Set(homeQueue.map((b) => b.queue_id));
+        queue = queue.filter((q) => !sentIds.has(q.queue_id));
+      }
+
+      hp.lastSyncAt = syncServerTime || new Date().toISOString();
       hp.lastSyncError = '';
       hp.syncFailSince = '';
       saveLocalOnly();
@@ -1230,9 +2300,24 @@
   function ensureTodayCards(kidId) {
     const kid = getKid(kidId);
     if (!kid) return [];
-    const today = formatDateLocal(new Date());
-    const dayKey = getDayKey(new Date());
+    const targetDt = new Date();
+    const today = formatDateLocal(targetDt);
+    const dayKey = getDayKey(targetDt);
     const nowIso = new Date().toISOString();
+    // Apply any scheduled next-week adjustment when effectiveWeekStart has arrived
+    applyPendingWeeklyAdjustmentsIfDue(kidId, today);
+
+    // P1 (v2.7.5): Mid-day preset switch freezes today's existing day_card set until scheduleEffectiveDate
+    const s90Freeze = getKidSeason90State(kidId);
+    const existingTodayCards = state.day_card.filter((c) => c.kid_id === kidId && c.date === today && !c.deleted);
+    if (
+      s90Freeze && s90Freeze.activePreset &&
+      isValidLocalDateStr(s90Freeze.activePreset.scheduleEffectiveDate) &&
+      today < s90Freeze.activePreset.scheduleEffectiveDate &&
+      existingTodayCards.length > 0
+    ) {
+      return existingTodayCards.sort((a, b) => (a.slot || 0) - (b.slot || 0));
+    }
 
     // 오늘 요일에 활성화된 최신 부모 미션 템플릿 목록
     const templates = state.mission
@@ -1264,7 +2349,7 @@
       if (!entry) return;
       const { m, slot } = entry;
       const nextMin = Number(m.minutes) || 15;
-      const nextCoin = Number(m.coin) || 1;
+      const nextCoin = Number(m.coin != null ? m.coin : m.coin_value) || 1;
       const nextDetail = m.detail || '';
       if (c.status === 'planned') {
         if (c.title !== m.title || c.detail !== nextDetail || Number(c.minutes) !== nextMin || Number(c.coin_value) !== nextCoin || Number(c.slot) !== slot) {
@@ -1291,7 +2376,7 @@
       const row = {
         id: `dc_${today}_${kidId}_${m.id}`, home_id: kid.home_id, kid_id: kidId,
         date: today, slot: idx + 1, mission_id: m.id,
-        title: m.title, detail: m.detail || '', minutes: Number(m.minutes) || 15, coin_value: Number(m.coin) || 1,
+        title: m.title, detail: m.detail || '', minutes: Number(m.minutes) || 15, coin_value: Number(m.coin != null ? m.coin : m.coin_value) || 1,
         status: 'planned', started_at: '', paused_ms: 0, paused_at: '', ended_at: '',
         flipped: false, updated_at: nowIso
       };
@@ -1348,6 +2433,15 @@
       const t = parseDateLocal(day).getTime();
       if (t >= startDt && t < endDt) days.add(day);
     });
+    // P1 (v2.7.5): Include 0C-capped minimum completion days so activity KPI is decoupled from coin payout
+    const s90 = getKidSeason90State(kidId);
+    if (s90 && s90.minDoneByDate) {
+      Object.keys(s90.minDoneByDate).forEach((day) => {
+        if (!s90.minDoneByDate[day] || !isValidLocalDateStr(day)) return;
+        const t = parseDateLocal(day).getTime();
+        if (t >= startDt && t < endDt) days.add(day);
+      });
+    }
     return days;
   }
 
@@ -1395,19 +2489,44 @@
 
   function getTodayMinimumDone(kidId) {
     const today = formatDateLocal(new Date());
-    if (getNetCoinsForRef(kidId, `min_${today}`) > 0) return true;
+    if (isMinimumDoneToday(kidId)) return true;
     return state.day_card.some((c) => c.kid_id === kidId && c.date === today && c.status === 'done');
+  }
+
+  function getPendingRewardCoinCost(kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return 0;
+    return getState().reward
+      .filter((r) => r.home_id === kid.home_id && !r.deleted && r.status === 'requested' && r.requested_by === kidId)
+      .reduce((sum, r) => sum + Math.max(0, Number(r.requested_coin || r.price) || 0), 0);
   }
 
   function getWeeklyRewardRequestCount(kidId) {
     const start = getWeekStartStr(new Date());
     const startDt = parseDateLocal(start).getTime();
     const endDt = startDt + 7 * 24 * 60 * 60 * 1000;
-    return getState().reward.filter((r) => {
-      if (r.requested_by !== kidId || !r.requested_at) return false;
-      const t = new Date(r.requested_at).getTime();
-      return t >= startDt && t < endDt && (r.status === 'requested' || r.status === 'approved' || r.status === 'redeemed');
-    }).length;
+    const seen = new Set();
+    let count = 0;
+    getState().reward.forEach((r) => {
+      if (r.requested_by === kidId && r.requested_at && (r.status === 'requested' || r.status === 'approved' || r.status === 'redeemed')) {
+        const t = new Date(r.requested_at).getTime();
+        if (t >= startDt && t < endDt) {
+          const key = `${r.id}:${r.requested_at}`;
+          if (!seen.has(key)) { seen.add(key); count++; }
+        }
+      }
+      if (Array.isArray(r.request_history)) {
+        r.request_history.forEach((h) => {
+          if (!h || h.kid_id !== kidId || !h.requested_at) return;
+          const t = new Date(h.requested_at).getTime();
+          if (t >= startDt && t < endDt) {
+            const key = `${r.id}:${h.requested_at}`;
+            if (!seen.has(key)) { seen.add(key); count++; }
+          }
+        });
+      }
+    });
+    return count;
   }
 
   function clampNegativeDelta(kidId, rawDelta) {
@@ -1446,6 +2565,8 @@
 
   // 부모 코인 보정 (append-only: bonus +1 또는 cancel -1, 잔액 0 미만 차단)
   function appendParentCoin(homeId, kidId, kind, delta, note) {
+    if (isStorageWriteLocked()) return null;
+    if (isChildPairedDevice(homeId)) return null;
     const safeDelta = clampNegativeDelta(kidId, delta);
     if (!safeDelta) return null;
     const hp = getHomePref(homeId);
@@ -1512,13 +2633,38 @@
     return card;
   }
 
+  const INTERNAL_PARENT_APPROVE_TOKEN = Symbol('tm_parent_approve');
+
+  function previewCardReviewGrant(cardId) {
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card || card.status === 'done') return { ok: false, expected: 0, requested: 0, cappedByLimit: false };
+    const requested = Math.round(Number(card.coin_value) || 0);
+    if (requested <= 0) return { ok: false, expected: 0, requested: 0, cappedByLimit: false };
+    const cardDate = String(card.date || formatDateLocal(new Date()));
+    const netForCard = getNetCoinsForRef(card.kid_id, card.id);
+    const evId = buildSeason90EventId('earn', card.home_id, card.kid_id, cardDate, card.id);
+    if (netForCard > 0 || state.coin.some((c) => c.id === evId)) {
+      return { ok: true, expected: 0, requested, cappedByLimit: false, alreadyGranted: true };
+    }
+    const s90Prev = getKidSeason90State(card.kid_id);
+    const isPreSeasonPrev = Boolean(s90Prev.optedIn && s90Prev.startDate && cardDate < s90Prev.startDate);
+    const allowed = isPreSeasonPrev ? requested : computeAllowedSeason90Earn(card.kid_id, cardDate, requested, 'block');
+    return { ok: true, expected: allowed, requested, cappedByLimit: allowed < requested, preSeason: isPreSeasonPrev };
+  }
+
   function approveCardReview(cardId) {
-    return completeCard(cardId);
+    if (isStorageWriteLocked()) return null;
+    const card = state.day_card.find((c) => c.id === cardId);
+    if (!card || card.status !== 'pending_review') return null;
+    if (isChildPairedDevice(card.home_id)) return null;
+    return _completeCardInternal(cardId, undefined, INTERNAL_PARENT_APPROVE_TOKEN);
   }
 
   function rejectCardReview(cardId) {
+    if (isStorageWriteLocked()) return null;
     const card = state.day_card.find((c) => c.id === cardId);
     if (!card) return null;
+    if (isChildPairedDevice(card.home_id)) return null;
     const nowIso = new Date().toISOString();
     card.status = 'planned';
     card.flipped = false;
@@ -1535,7 +2681,10 @@
     const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
     if (!reward) return null;
     if (patch.name !== undefined) reward.name = String(patch.name).trim() || reward.name;
-    if (patch.price !== undefined) reward.price = Math.max(1, Math.round(Number(patch.price) || 1));
+    // v2.7.8: Freeze reward price while a kid's request is pending approval
+    if (patch.price !== undefined && reward.status !== 'requested') {
+      reward.price = Math.max(1, Math.round(Number(patch.price) || 1));
+    }
     if (patch.target_kid_id !== undefined) reward.target_kid_id = patch.target_kid_id || 'all';
     reward.updated_at = new Date().toISOString();
     save([{ table: 'reward', row: reward }], homeId);
@@ -1548,6 +2697,7 @@
     const nowIso = new Date().toISOString();
     mission.deleted = true;
     mission.active = false;
+    clearMissionWeeklyAdjMeta(mission);
     mission.updated_at = nowIso;
     const today = formatDateLocal(new Date());
     for (let i = state.day_card.length - 1; i >= 0; i--) {
@@ -1579,9 +2729,42 @@
     return kid;
   }
 
-  function completeCard(cardId, elapsedSec) {
+  function _completeCardInternal(cardId, elapsedSec, approveToken) {
+    if (isStorageWriteLocked()) return null;
     const card = state.day_card.find((c) => c.id === cardId);
     if (!card || card.status === 'done') return null;
+    const isParentApproval = approveToken === INTERNAL_PARENT_APPROVE_TOKEN;
+    if (card.status === 'pending_review' && !isParentApproval) {
+      // Direct completion cannot bypass pending_review on child devices
+      if (isChildPairedDevice(card.home_id)) return null;
+    }
+    const kid = getKid(card.kid_id);
+    if (!kid) return null;
+    const todayStr = formatDateLocal(new Date());
+    const cardDate = String(card.date || todayStr);
+    if (!isValidLocalDateStr(cardDate)) return null;
+    // Strict date boundary: direct completion must be actual today; parent approval allows verified original card.date <= today
+    if (isParentApproval) {
+      if (cardDate > todayStr) return null;
+    } else {
+      if (cardDate !== todayStr) return null;
+    }
+    const s90 = getKidSeason90State(card.kid_id);
+    const isPreSeasonCard = Boolean(s90.optedIn && s90.startDate && cardDate < s90.startDate);
+    if (isPreSeasonCard && !isParentApproval) return null;
+    if (card.mission_id) {
+      const mExists = state.mission.some((m) => m.id === card.mission_id && m.home_id === card.home_id);
+      if (!mExists) return null;
+    }
+    const rawCoinVal = Number(card.coin_value);
+    if (!Number.isFinite(rawCoinVal) || !Number.isInteger(rawCoinVal) || rawCoinVal <= 0) return null;
+    const requestedCoins = rawCoinVal;
+
+    const snapCard = Object.assign({}, card);
+    const snapCoinLen = state.coin.length;
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+
     const nowIso = new Date().toISOString();
     card.status = 'done'; card.flipped = true; card.ended_at = nowIso; card.paused_at = ''; card.updated_at = nowIso;
     if (elapsedSec !== undefined && elapsedSec !== null) {
@@ -1589,60 +2772,175 @@
     }
     const hp = getHomePref(card.home_id);
     const netForCard = getNetCoinsForRef(card.kid_id, card.id);
-    if (netForCard <= 0) {
-      const coinRow = {
-        id: uid('coin'), home_id: card.home_id, kid_id: card.kid_id,
-        created_at: nowIso, kind: 'block', delta: Number(card.coin_value) || 1,
-        ref_id: card.id, note: card.title, device: hp.deviceName || '우리 집 기기'
-      };
-      state.coin.push(coinRow);
-      save([{ table: 'day_card', row: card }, { table: 'coin', row: coinRow }], card.home_id);
-      return { card, coin: coinRow };
+    const evId = buildSeason90EventId('earn', card.home_id, card.kid_id, cardDate, card.id);
+    const alreadyById = state.coin.some((c) => c.id === evId);
+    let coinRow = null;
+    let cappedByLimit = false;
+    let granted = 0;
+
+    if (netForCard <= 0 && !alreadyById) {
+      const allowed = isPreSeasonCard ? requestedCoins : computeAllowedSeason90Earn(card.kid_id, cardDate, requestedCoins, 'block');
+      if (allowed < requestedCoins) cappedByLimit = true;
+      if (allowed > 0) {
+        coinRow = {
+          id: evId, home_id: card.home_id, kid_id: card.kid_id,
+          created_at: nowIso, kind: 'block', delta: allowed,
+          ref_id: card.id, note: card.title, device: hp.deviceName || '우리 집 기기',
+          meta_date: cardDate
+        };
+        state.coin.push(coinRow);
+        granted = allowed;
+      }
     }
-    save([{ table: 'day_card', row: card }], card.home_id);
-    return { card, coin: null };
+
+    const s90Changed = recordSeason90ActivityStamp(card.kid_id, cardDate, 'card');
+    const changes = [{ table: 'day_card', row: card }];
+    if (coinRow) changes.push({ table: 'coin', row: coinRow });
+    if (s90Changed) changes.push({ table: 'kid', row: kid });
+
+    const saved = save(changes, card.home_id);
+    if (!saved) {
+      Object.assign(card, snapCard);
+      state.coin.length = snapCoinLen;
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return null;
+    }
+    return { card, coin: coinRow, granted, requested: requestedCoins, cappedByLimit, stampDate: cardDate, stampRecorded: s90Changed };
+  }
+
+  function completeCard(cardId, elapsedSec) {
+    return _completeCardInternal(cardId, elapsedSec, null);
+  }
+
+  function isMinimumDoneToday(kidId) {
+    const todayStr = formatDateLocal(new Date());
+    const minRef = `min_${todayStr}`;
+    if (getNetCoinsForRef(kidId, minRef) > 0) return true;
+    const s90 = getKidSeason90State(kidId);
+    return Boolean(s90.minDoneByDate && s90.minDoneByDate[todayStr]);
   }
 
   function completeMinimum(kidId) {
+    if (isStorageWriteLocked()) return null;
     const kid = getKid(kidId);
     if (!kid) return null;
-    const today = formatDateLocal(new Date());
-    const minRef = `min_${today}`;
-    if (getNetCoinsForRef(kidId, minRef) > 0) return { already: true };
+    const targetDate = formatDateLocal(new Date());
+    const s90 = getKidSeason90State(kidId);
+    if (s90.optedIn && s90.startDate && targetDate < s90.startDate) return { ok: false, reason: 'before_season_start' };
+
+    const minRef = `min_${targetDate}`;
+    const evId = buildSeason90EventId('min', kid.home_id, kidId, targetDate, minRef);
+    const alreadyMinDone = getNetCoinsForRef(kidId, minRef) > 0 || state.coin.some((c) => c.id === evId) || Boolean(s90.minDoneByDate && s90.minDoneByDate[targetDate]);
+    if (alreadyMinDone) {
+      return { already: true, granted: 0, requested: 1, cappedByLimit: false };
+    }
+    const allowed = computeAllowedSeason90Earn(kidId, targetDate, 1, 'minimum');
+    const snapCoinLen = state.coin.length;
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+
+    const hp = getHomePref(kid.home_id);
+    let row = null;
+    let granted = 0;
+    const changes = [];
+    if (allowed > 0) {
+      row = {
+        id: evId, home_id: kid.home_id, kid_id: kidId,
+        created_at: new Date().toISOString(), kind: 'minimum', delta: allowed,
+        ref_id: minRef, note: `최소선 (${kid.min_minutes}분)`, device: hp.deviceName || '우리 집 기기',
+        meta_date: targetDate
+      };
+      state.coin.push(row);
+      changes.push({ table: 'coin', row });
+      granted = allowed;
+    }
+    // Always persist today's minimum completion flag so 0C cap days don't re-trigger celebration or stay clickable
+    if (!s90.minDoneByDate || typeof s90.minDoneByDate !== 'object') s90.minDoneByDate = {};
+    s90.minDoneByDate[targetDate] = true;
+    writeKidSeason90StateInMemory(kidId, s90);
+    const s90Changed = recordSeason90ActivityStamp(kidId, targetDate, 'minimum');
+    changes.push({ table: 'kid', row: kid });
+
+    const saved = save(changes, kid.home_id);
+    if (!saved) {
+      state.coin.length = snapCoinLen;
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return null;
+    }
+    return { already: false, coin: row, granted, requested: 1, cappedByLimit: allowed === 0, stampDate: targetDate, stampRecorded: s90Changed };
+  }
+
+  // K6 parent-receive boundary: independently block synced-home negative spend & negative balance
+  function spendLegacyAvatarCoin(kidId, amount, note) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const cost = Math.trunc(Number(amount));
+    if (!Number.isFinite(cost) || !Number.isInteger(cost) || cost <= 0) {
+      return { ok: false, reason: 'invalid_amount' };
+    }
+    if (canSync(kid.home_id)) {
+      return { ok: false, blocked: true, reason: 'sync_atomic_purchase_unsupported' };
+    }
+    const bal = getCoinBalance(kidId);
+    if (bal < cost) {
+      return { ok: false, reason: 'insufficient_balance', balance: bal, cost };
+    }
+    const snapCoinLen = state.coin.length;
+    const snapQueueLen = queue.length;
     const hp = getHomePref(kid.home_id);
     const row = {
       id: uid('coin'), home_id: kid.home_id, kid_id: kidId,
-      created_at: new Date().toISOString(), kind: 'minimum', delta: 1,
-      ref_id: minRef, note: `최소선 (${kid.min_minutes}분)`, device: hp.deviceName || '우리 집 기기'
+      created_at: new Date().toISOString(), kind: 'cancel', delta: -cost,
+      ref_id: 'avatar_studio_spend', note: String(note || '아바타 비밀기지').trim(),
+      device: hp.deviceName || '우리 집 기기'
     };
     state.coin.push(row);
-    save([{ table: 'coin', row }], kid.home_id);
-    return { already: false, coin: row };
+    const saved = save([{ table: 'coin', row }], kid.home_id);
+    if (!saved) {
+      state.coin.length = snapCoinLen;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, spent: cost, balanceAfter: getCoinBalance(kidId), coin: row };
   }
 
   function requestReward(rewardId, kidId) {
     const kid = getKid(kidId);
     if (!kid) return { ok: false, reason: '프로필을 찾지 못했어요.' };
-    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === kid.home_id);
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === kid.home_id && !r.deleted && r.status !== 'deleted');
     if (!reward || reward.status !== 'open') return { ok: false, reason: '이미 신청되었거나 열려 있지 않아요.' };
     if (reward.target_kid_id && reward.target_kid_id !== 'all' && reward.target_kid_id !== kidId) {
       return { ok: false, reason: '다른 자녀 전용 물건이에요.' };
     }
-    if (getCoinBalance(kidId) < Number(reward.price)) return { ok: false, reason: '코인이 아직 조금 부족해.' };
+    const price = Math.max(1, Math.round(Number(reward.price) || 1));
+    const pendingCost = getPendingRewardCoinCost(kidId);
+    const availableBalance = getCoinBalance(kidId) - pendingCost;
+    if (availableBalance < price) {
+      return { ok: false, reason: pendingCost > 0 ? `승인 대기 중인 보상(${pendingCost}C)을 빼면 코인이 조금 부족해.` : '코인이 아직 조금 부족해.' };
+    }
     const wk = ensureCurrentWeek(kid.home_id);
     const cap = Number(wk.weekly_reward_cap) || 2;
     if (getWeeklyRewardRequestCount(kidId) >= cap) return { ok: false, reason: `이번 주 신청 상한(${cap}건)을 다 썼어.` };
 
     const nowIso = new Date().toISOString();
-    reward.status = 'requested'; reward.requested_by = kidId; reward.requested_at = nowIso; reward.updated_at = nowIso;
+    reward.status = 'requested';
+    reward.requested_by = kidId;
+    reward.requested_at = nowIso;
+    reward.requested_coin = price;
+    reward.updated_at = nowIso;
     save([{ table: 'reward', row: reward }], kid.home_id);
     return { ok: true, reward };
   }
 
   function approveReward(rewardId, homeId) {
-    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
+    if (isStorageWriteLocked()) return { ok: false, reason: '저장소 잠금 상태예요.' };
+    if (isChildPairedDevice(homeId)) return { ok: false, reason: '자녀 전용 기기에서는 보상을 승인할 수 없어요.' };
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId && !r.deleted);
     if (!reward || reward.status !== 'requested') return { ok: false, reason: '승인 대기 중인 보상이 아니에요.' };
-    const price = Math.abs(Number(reward.price) || 0);
+    const price = Math.abs(Number(reward.requested_coin || reward.price) || 0);
     const curBal = getCoinBalance(reward.requested_by);
     if (curBal < price) {
       return { ok: false, reason: `현재 보유 코인(${curBal})이 가격(${price})보다 부족해 승인할 수 없어요.` };
@@ -1672,7 +2970,14 @@
   function resetRewardForNextWeek(rewardId, homeId) {
     const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
     if (!reward) return null;
-    reward.status = 'open'; reward.requested_by = ''; reward.requested_at = ''; reward.approved_at = ''; reward.updated_at = new Date().toISOString();
+    if (reward.requested_by && reward.requested_at && (reward.status === 'requested' || reward.status === 'approved' || reward.status === 'redeemed')) {
+      if (!Array.isArray(reward.request_history)) reward.request_history = [];
+      if (!reward.request_history.some((h) => h && h.kid_id === reward.requested_by && h.requested_at === reward.requested_at)) {
+        reward.request_history.push({ kid_id: reward.requested_by, requested_at: reward.requested_at, status: reward.status });
+      }
+      if (reward.request_history.length > 20) reward.request_history = reward.request_history.slice(-20);
+    }
+    reward.status = 'open'; reward.requested_by = ''; reward.requested_at = ''; reward.requested_coin = 0; reward.approved_at = ''; reward.updated_at = new Date().toISOString();
     save([{ table: 'reward', row: reward }], homeId);
     return reward;
   }
@@ -1852,16 +3157,70 @@
     try { return JSON.parse(raw); } catch (_) { return null; }
   }
 
-  function saveKidAvatarState(kidId, avatarStateJson, incomingUpdatedAt) {
+  function saveKidAvatarState(kidId, avatarStateJson, incomingUpdatedAt, incomingRev) {
+    if (isStorageWriteLocked()) return false;
     const kid = getKid(kidId);
-    if (!kid || !avatarStateJson || avatarStateJson.length > 45000) return false;
-    const cur = parseAvatarState(kid.avatar_state);
-    const curTs = Number(cur && cur.updatedAt) || 0;
-    const incTs = Number(incomingUpdatedAt) || 0;
-    if (incTs <= curTs) return false;
-    kid.avatar_state = avatarStateJson;
+    if (!kid || !avatarStateJson) return false;
+    const rawStr = typeof avatarStateJson === 'string' ? avatarStateJson : JSON.stringify(avatarStateJson);
+    if (rawStr.length > 45000) return false;
+    const inc = parseAvatarState(rawStr);
+    if (!inc || typeof inc !== 'object' || Array.isArray(inc)) return false;
+
+    const cur = parseAvatarState(kid.avatar_state) || {};
+    const curTs = Number(cur.updatedAt) || 0;
+    const incTs = Number(incomingUpdatedAt != null ? incomingUpdatedAt : inc.updatedAt) || 0;
+    const curRev = Number(cur.avatar_rev) || 0;
+    const incRev = Number(incomingRev != null ? incomingRev : inc.avatar_rev) || 0;
+
+    // Accept if rev strictly advances or timestamp strictly advances
+    if (incRev < curRev) return false;
+    if (incRev === curRev && incTs <= curTs) return false;
+
+    // P0-4 & P1 (v2.7.5): ALWAYS preserve & merge season90 namespace so K6 avatar.html saves never wipe Season 90 state or revert activePreset/weeklyAdjustment
+    const ledgerPurchased = getKidLedgerPurchasedSkus(kidId);
+    const incForMerge = Object.assign({}, inc);
+    if (cur.season90 && incForMerge.season90 && typeof incForMerge.season90 === 'object') {
+      const curS90Norm = normalizeSeason90SubState(cur.season90);
+      const incS90Copy = Object.assign({}, incForMerge.season90);
+      // General K6 avatar save must never overwrite parent-managed activePreset or resurrect retired weekly adjustment
+      if (curS90Norm.activePreset) {
+        const curApTs = getPresetUpdatedAtMs(curS90Norm.activePreset);
+        const incApTs = getPresetUpdatedAtMs(incS90Copy.activePreset);
+        if (!incS90Copy.activePreset || incApTs <= curApTs) {
+          incS90Copy.activePreset = curS90Norm.activePreset;
+        }
+      }
+      if (!incS90Copy.appliedWeeklyAdjustmentIds || incS90Copy.appliedWeeklyAdjustmentIds.length < curS90Norm.appliedWeeklyAdjustmentIds.length) {
+        incS90Copy.appliedWeeklyAdjustmentIds = Array.from(new Set([...(curS90Norm.appliedWeeklyAdjustmentIds || []), ...(incS90Copy.appliedWeeklyAdjustmentIds || [])]));
+      }
+      if (curS90Norm.pendingWeeklyAdjustment === null && incS90Copy.pendingWeeklyAdjustment) {
+        const pId = getWeeklyAdjustmentId(incS90Copy.pendingWeeklyAdjustment);
+        if (pId && incS90Copy.appliedWeeklyAdjustmentIds.includes(pId)) {
+          incS90Copy.pendingWeeklyAdjustment = null;
+        }
+      }
+      incForMerge.season90 = incS90Copy;
+    }
+    let mergedStr = mergeSeason90AvatarStates(cur, incForMerge, true, ledgerPurchased);
+    const mergedObj = parseAvatarState(mergedStr) || Object.assign({}, cur, inc);
+    if (cur.season90 && !inc.season90) {
+      mergedObj.season90 = normalizeSeason90SubState(cur.season90);
+    }
+    mergedObj.avatar_rev = Math.max(curRev, incRev) + 1;
+    mergedObj.updatedAt = Math.max(curTs, incTs, Date.now());
+    const finalJson = JSON.stringify(mergedObj);
+    if (finalJson.length > 48000) return false;
+
+    const snapAvatar = kid.avatar_state;
+    const snapUpdated = kid.updated_at;
+    kid.avatar_state = finalJson;
     kid.updated_at = new Date().toISOString();
-    save([{ table: 'kid', row: kid }], kid.home_id);
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      kid.updated_at = snapUpdated;
+      return false;
+    }
     return true;
   }
 
@@ -1869,7 +3228,9 @@
   function isKidDayAchieved(kidId, dateStr) {
     const doneCard = state.day_card.some((c) => c.kid_id === kidId && c.date === dateStr && c.status === 'done');
     if (doneCard) return true;
-    return getNetCoinsForRef(kidId, `min_${dateStr}`) > 0;
+    if (getNetCoinsForRef(kidId, `min_${dateStr}`) > 0) return true;
+    const s90 = getKidSeason90State(kidId);
+    return Boolean(s90 && s90.minDoneByDate && s90.minDoneByDate[dateStr]);
   }
 
   function getKidStreak(kidId) {
@@ -1904,7 +3265,8 @@
       d.setDate(monday.getDate() + i);
       const dateStr = formatDateLocal(d);
       const doneCount = state.day_card.filter((c) => c.kid_id === kidId && c.date === dateStr && c.status === 'done').length;
-      const achieved = doneCount >= 1 || getNetCoinsForRef(kidId, `min_${dateStr}`) > 0;
+      const s90St = getKidSeason90State(kidId);
+      const achieved = doneCount >= 1 || getNetCoinsForRef(kidId, `min_${dateStr}`) > 0 || Boolean(s90St && s90St.minDoneByDate && s90St.minDoneByDate[dateStr]);
       return { dayKey, label: labels[i], dateStr, isToday: dateStr === todayStr, doneCount, achieved };
     });
   }
@@ -1961,6 +3323,2110 @@
     return true;
   }
 
+
+  // =========================================================================
+  // Season 90 Self-Directed Reward System Engine (v2.7.1)
+  // =========================================================================
+  const INTERNAL_SERVER_PURCHASE_TOKEN = Symbol('season90_verified_server_purchase');
+  const SEASON90_PRESET_MANIFEST = [
+    { presetId: 'primary-low-standard', displayName: '초등 저학년 · 균형형 (주 5일 · 일 9C / 주 45C)', path: './presets/primary-low-standard.tm-preset.json' },
+    { presetId: 'primary-low-light', displayName: '초등 저학년 · 가볍게 (주 3일 15C / 주 5일 선택 최대 25C)', path: './presets/primary-low-light.tm-preset.json' },
+    { presetId: 'primary-high-standard', displayName: '초등 고학년 · 균형형 (주 5일 · 일 9C / 주 45C)', path: './presets/primary-high-standard.tm-preset.json' },
+    { presetId: 'primary-high-light', displayName: '초등 고학년 · 가볍게 (주 3일 15C / 주 5일 선택 최대 25C)', path: './presets/primary-high-light.tm-preset.json' },
+    { presetId: 'middle-standard', displayName: '중학생 · 균형형 (주 5일 · 일 9C / 주 45C)', path: './presets/middle-standard.tm-preset.json' },
+    { presetId: 'middle-light', displayName: '중학생 · 가볍게 (주 3일 15C / 주 5일 선택 최대 25C)', path: './presets/middle-light.tm-preset.json' }
+  ];
+
+  let season90CatalogCache = null;
+
+  function setSeason90Catalog(catalogObj) {
+    if (catalogObj && Array.isArray(catalogObj.items)) {
+      season90CatalogCache = catalogObj;
+      return true;
+    }
+    return false;
+  }
+
+  function getSeason90Catalog() {
+    return season90CatalogCache;
+  }
+
+  async function loadSeason90Catalog() {
+    if (season90CatalogCache) return season90CatalogCache;
+    if (typeof fetch !== 'function') return null;
+    try {
+      const res = await fetch('./catalog/season90_catalog.json', { cache: 'no-cache' });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (data && Array.isArray(data.items)) {
+        season90CatalogCache = data;
+        return data;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function encodeEventPart(val) {
+    const s = encodeURIComponent(String(val == null ? '' : val));
+    return `${s.length}:${s}`;
+  }
+
+  function buildSeason90EventId(prefix, homeId, kidId, dateOrScope, refId) {
+    return `s90_${prefix}|${encodeEventPart(homeId)}|${encodeEventPart(kidId)}|${encodeEventPart(dateOrScope)}|${encodeEventPart(refId)}`;
+  }
+
+  function isValidLocalDateStr(dateStr) {
+    if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+    const parts = dateStr.split('-').map(Number);
+    const y = parts[0], m = parts[1], d = parts[2];
+    if (y < 2020 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(y, m - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+  }
+
+  function getWeekStartForDateStr(dateStr) {
+    const parts = dateStr.split('-').map(Number);
+    const dt = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0, 0);
+    return getWeekStartStr(dt);
+  }
+
+  function getKidLedgerPurchasedSkus(kidId) {
+    if (!kidId || !state || !Array.isArray(state.coin)) return [];
+    const set = new Set();
+    state.coin.forEach((c) => {
+      if (c && c.kid_id === kidId && c.kind === 'season90_buy' && Number(c.delta) < 0 && typeof c.ref_id === 'string' && c.ref_id.trim()) {
+        set.add(c.ref_id.trim());
+      }
+    });
+    return Array.from(set).sort();
+  }
+
+  function getWeeklyAdjustmentId(pend) {
+    if (!pend || typeof pend !== 'object') return '';
+    if (typeof pend.id === 'string' && pend.id.trim()) return pend.id.trim();
+    const wk = String(pend.effectiveWeekStart || '');
+    const ch = String(pend.choice || '');
+    const ts = String(pend.scheduledAt || '');
+    return (wk || ch || ts) ? `wadj_${wk}_${ch}_${ts}` : '';
+  }
+
+  function getPresetUpdatedAtMs(ap) {
+    if (!ap || typeof ap !== 'object') return 0;
+    if (Number.isFinite(Number(ap.updatedAtMs)) && Number(ap.updatedAtMs) > 0) return Number(ap.updatedAtMs);
+    const iso = ap.updatedAt || (ap.lastWeeklyAdjustment && ap.lastWeeklyAdjustment.appliedAt) || ap.appliedAt || '';
+    const parsed = iso ? Date.parse(iso) : 0;
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  function defaultSeason90SubState() {
+    return {
+      optedIn: false,
+      startDate: '',
+      ownedSkus: [],
+      purchasedSkus: [],
+      equipped: {},
+      equippedMeta: {},
+      favoriteSku: '',
+      claimedMilestones: [],
+      claimedStarterChoices: {},
+      starterChoiceMeta: {},
+      claimedMilestoneChoices: {},
+      milestoneChoiceMeta: {},
+      minDoneByDate: {},
+      requiredGoalByDate: {},
+      pendingWeeklyAdjustment: null,
+      appliedWeeklyAdjustmentIds: [],
+      weeklyAdjEffects: {},
+      manualMissionEdits: {},
+      stampsByDate: {},
+      activePreset: null
+    };
+  }
+
+  function normalizeSeason90SubState(raw) {
+    const base = defaultSeason90SubState();
+    if (!raw || typeof raw !== 'object') return base;
+    if (typeof raw.startDate === 'string' && isValidLocalDateStr(raw.startDate)) base.startDate = raw.startDate;
+    base.optedIn = raw.optedIn === true || Boolean(base.startDate) || Boolean(raw.activePreset);
+    if (Array.isArray(raw.purchasedSkus)) {
+      base.purchasedSkus = Array.from(new Set(raw.purchasedSkus.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))).sort();
+    }
+    if (Array.isArray(raw.ownedSkus)) {
+      base.ownedSkus = Array.from(new Set([...raw.ownedSkus.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()), ...base.purchasedSkus])).sort();
+    } else if (base.purchasedSkus.length > 0) {
+      base.ownedSkus = base.purchasedSkus.slice();
+    }
+    if (raw.equipped && typeof raw.equipped === 'object' && !Array.isArray(raw.equipped)) {
+      const eq = {};
+      Object.keys(raw.equipped).forEach((slot) => {
+        const sku = raw.equipped[slot];
+        if (typeof sku === 'string' && sku.trim()) eq[slot] = sku.trim();
+      });
+      base.equipped = eq;
+    }
+    if (raw.equippedMeta && typeof raw.equippedMeta === 'object' && !Array.isArray(raw.equippedMeta)) {
+      const em = {};
+      Object.keys(raw.equippedMeta).forEach((slot) => {
+        const entry = raw.equippedMeta[slot];
+        if (entry && typeof entry === 'object') {
+          const ts = Number(entry.updatedAt) || 0;
+          const skuVal = entry.sku === null ? null : (typeof entry.sku === 'string' && entry.sku.trim() ? entry.sku.trim() : null);
+          em[slot] = { sku: skuVal, updatedAt: ts };
+        }
+      });
+      base.equippedMeta = em;
+    }
+    if (typeof raw.favoriteSku === 'string') base.favoriteSku = raw.favoriteSku.trim();
+    if (Array.isArray(raw.claimedMilestones)) {
+      base.claimedMilestones = Array.from(new Set(raw.claimedMilestones.filter((x) => typeof x === 'string' && x.trim()))).sort();
+    }
+    if (raw.claimedStarterChoices && typeof raw.claimedStarterChoices === 'object' && !Array.isArray(raw.claimedStarterChoices)) {
+      const cs = {};
+      ['first_completion', 'third_activity'].forEach((k) => {
+        if (typeof raw.claimedStarterChoices[k] === 'string' && raw.claimedStarterChoices[k].trim()) {
+          cs[k] = raw.claimedStarterChoices[k].trim();
+        }
+      });
+      base.claimedStarterChoices = cs;
+    }
+    if (raw.starterChoiceMeta && typeof raw.starterChoiceMeta === 'object' && !Array.isArray(raw.starterChoiceMeta)) {
+      const sm = {};
+      ['first_completion', 'third_activity'].forEach((k) => {
+        const entry = raw.starterChoiceMeta[k];
+        if (entry && typeof entry === 'object' && typeof entry.sku === 'string' && entry.sku.trim()) {
+          sm[k] = { sku: entry.sku.trim(), chosenAt: Number(entry.chosenAt) || 0 };
+        }
+      });
+      base.starterChoiceMeta = sm;
+    }
+    if (raw.stampsByDate && typeof raw.stampsByDate === 'object' && !Array.isArray(raw.stampsByDate)) {
+      const st = {};
+      Object.keys(raw.stampsByDate).forEach((d) => {
+        if (isValidLocalDateStr(d) && raw.stampsByDate[d]) st[d] = true;
+      });
+      base.stampsByDate = st;
+    }
+    if (raw.claimedMilestoneChoices && typeof raw.claimedMilestoneChoices === 'object' && !Array.isArray(raw.claimedMilestoneChoices)) {
+      Object.keys(raw.claimedMilestoneChoices).forEach((k) => {
+        if (typeof raw.claimedMilestoneChoices[k] === 'string' && raw.claimedMilestoneChoices[k].trim()) {
+          base.claimedMilestoneChoices[k] = raw.claimedMilestoneChoices[k].trim();
+        }
+      });
+    }
+    if (raw.milestoneChoiceMeta && typeof raw.milestoneChoiceMeta === 'object' && !Array.isArray(raw.milestoneChoiceMeta)) {
+      Object.keys(raw.milestoneChoiceMeta).forEach((k) => {
+        const entry = raw.milestoneChoiceMeta[k];
+        if (entry && typeof entry === 'object' && typeof entry.sku === 'string' && entry.sku.trim()) {
+          base.milestoneChoiceMeta[k] = { sku: entry.sku.trim(), chosenAt: Number(entry.chosenAt) || 0 };
+        }
+      });
+    }
+    if (raw.minDoneByDate && typeof raw.minDoneByDate === 'object') {
+      Object.keys(raw.minDoneByDate).forEach((d) => {
+        if (isValidLocalDateStr(d) && raw.minDoneByDate[d]) base.minDoneByDate[d] = true;
+      });
+    }
+    if (raw.requiredGoalByDate && typeof raw.requiredGoalByDate === 'object') {
+      Object.keys(raw.requiredGoalByDate).forEach((d) => {
+        if (isValidLocalDateStr(d) && raw.requiredGoalByDate[d]) base.requiredGoalByDate[d] = true;
+      });
+    }
+    if (Array.isArray(raw.appliedWeeklyAdjustmentIds)) {
+      base.appliedWeeklyAdjustmentIds = Array.from(new Set(raw.appliedWeeklyAdjustmentIds.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))).sort();
+    }
+    if (raw.weeklyAdjEffects && typeof raw.weeklyAdjEffects === 'object') {
+      Object.keys(raw.weeklyAdjEffects).forEach((k) => {
+        const e = raw.weeklyAdjEffects[k];
+        if (!e || typeof e !== 'object') return;
+        const eid = String(e.id || k || '').trim();
+        if (!eid) return;
+        base.weeklyAdjEffects[eid] = {
+          id: eid,
+          choice: String(e.choice || ''),
+          effectiveWeekStart: String(e.effectiveWeekStart || ''),
+          scheduledAtMs: Number(e.scheduledAtMs) || 0,
+          targetMissionId: String(e.targetMissionId || ''),
+          action: String(e.action || ''),
+          appliedAt: String(e.appliedAt || '')
+        };
+      });
+    }
+    if (raw.manualMissionEdits && typeof raw.manualMissionEdits === 'object') {
+      Object.keys(raw.manualMissionEdits).forEach((mid) => {
+        const me = raw.manualMissionEdits[mid];
+        if (!me || typeof me !== 'object' || !mid) return;
+        base.manualMissionEdits[mid] = {
+          active: Boolean(me.active),
+          deleted: Boolean(me.deleted),
+          updatedAt: String(me.updatedAt || '')
+        };
+      });
+    }
+    if (raw.pendingWeeklyAdjustment && typeof raw.pendingWeeklyAdjustment === 'object') {
+      const pCopy = Object.assign({}, raw.pendingWeeklyAdjustment);
+      const pId = getWeeklyAdjustmentId(pCopy);
+      if (!pId || !base.appliedWeeklyAdjustmentIds.includes(pId)) {
+        base.pendingWeeklyAdjustment = pCopy;
+      }
+    }
+    if (raw.activePreset && typeof raw.activePreset === 'object' && !Array.isArray(raw.activePreset)) {
+      base.activePreset = Object.assign({}, raw.activePreset);
+    }
+    return base;
+  }
+
+  function mergeSeason90AvatarStates(localAvStr, remoteAvStr, newerIsIncoming, extraPurchasedSkus) {
+    let locObj = null, remObj = null;
+    try { locObj = localAvStr ? (typeof localAvStr === 'string' ? JSON.parse(localAvStr) : localAvStr) : null; } catch (_) {}
+    try { remObj = remoteAvStr ? (typeof remoteAvStr === 'string' ? JSON.parse(remoteAvStr) : remoteAvStr) : null; } catch (_) {}
+    if (!locObj && !remObj) return null;
+    const primary = newerIsIncoming ? (remObj || locObj || {}) : (locObj || remObj || {});
+    const secondary = newerIsIncoming ? (locObj || {}) : (remObj || {});
+    const merged = Object.assign({}, secondary, primary);
+
+    if ((locObj && locObj.season90) || (remObj && remObj.season90)) {
+      const sLoc = normalizeSeason90SubState(locObj && locObj.season90);
+      const sRem = normalizeSeason90SubState(remObj && remObj.season90);
+      const sPrimary = newerIsIncoming ? sRem : sLoc;
+      const sSecondary = newerIsIncoming ? sLoc : sRem;
+
+      // P0-3: Deterministic single-entitlement starter resolution (never union two starter SKUs for the same stage!)
+      const starters = {};
+      const starterMeta = {};
+      const losingStarterSkus = new Set();
+      ['first_completion', 'third_activity'].forEach((stage) => {
+        const locSku = sLoc.claimedStarterChoices[stage] || '';
+        const remSku = sRem.claimedStarterChoices[stage] || '';
+        const locTs = (sLoc.starterChoiceMeta[stage] && sLoc.starterChoiceMeta[stage].chosenAt) || 0;
+        const remTs = (sRem.starterChoiceMeta[stage] && sRem.starterChoiceMeta[stage].chosenAt) || 0;
+        if (locSku && !remSku) {
+          starters[stage] = locSku;
+          starterMeta[stage] = { sku: locSku, chosenAt: locTs };
+        } else if (!locSku && remSku) {
+          starters[stage] = remSku;
+          starterMeta[stage] = { sku: remSku, chosenAt: remTs };
+        } else if (locSku && remSku) {
+          if (locSku === remSku) {
+            starters[stage] = locSku;
+            starterMeta[stage] = { sku: locSku, chosenAt: Math.min(locTs || Infinity, remTs || Infinity) === Infinity ? 0 : Math.min(locTs || Infinity, remTs || Infinity) };
+          } else {
+            // Deterministic tie-breaker: earliest chosenAt wins; if equal/zero, lexicographically smaller SKU wins
+            let winnerSku, winnerTs, loserSku;
+            if (locTs > 0 && remTs > 0 && locTs !== remTs) {
+              if (locTs < remTs) { winnerSku = locSku; winnerTs = locTs; loserSku = remSku; }
+              else { winnerSku = remSku; winnerTs = remTs; loserSku = locSku; }
+            } else if (locSku < remSku) {
+              winnerSku = locSku; winnerTs = locTs; loserSku = remSku;
+            } else {
+              winnerSku = remSku; winnerTs = remTs; loserSku = locSku;
+            }
+            starters[stage] = winnerSku;
+            starterMeta[stage] = { sku: winnerSku, chosenAt: winnerTs };
+            losingStarterSkus.add(loserSku);
+          }
+        }
+      });
+
+      // P0-3 (v2.7.4): Deterministic single-entitlement merge for free milestone choices
+      const milestoneChoices = {};
+      const milestoneChoiceMeta = {};
+      const losingChoiceSkus = new Set();
+      const allStageKeys = new Set([
+        ...Object.keys(sLoc.claimedMilestoneChoices || {}),
+        ...Object.keys(sRem.claimedMilestoneChoices || {})
+      ]);
+      allStageKeys.forEach((stageKey) => {
+        const locSku = (sLoc.claimedMilestoneChoices && sLoc.claimedMilestoneChoices[stageKey]) || '';
+        const remSku = (sRem.claimedMilestoneChoices && sRem.claimedMilestoneChoices[stageKey]) || '';
+        const locTs = (sLoc.milestoneChoiceMeta && sLoc.milestoneChoiceMeta[stageKey] && sLoc.milestoneChoiceMeta[stageKey].chosenAt) || 0;
+        const remTs = (sRem.milestoneChoiceMeta && sRem.milestoneChoiceMeta[stageKey] && sRem.milestoneChoiceMeta[stageKey].chosenAt) || 0;
+        if (locSku && !remSku) {
+          milestoneChoices[stageKey] = locSku;
+          milestoneChoiceMeta[stageKey] = { sku: locSku, chosenAt: locTs };
+        } else if (!locSku && remSku) {
+          milestoneChoices[stageKey] = remSku;
+          milestoneChoiceMeta[stageKey] = { sku: remSku, chosenAt: remTs };
+        } else if (locSku && remSku) {
+          if (locSku === remSku) {
+            milestoneChoices[stageKey] = locSku;
+            const minTs = Math.min(locTs || Infinity, remTs || Infinity);
+            milestoneChoiceMeta[stageKey] = { sku: locSku, chosenAt: minTs === Infinity ? 0 : minTs };
+          } else {
+            let winnerSku, winnerTs, loserSku;
+            if (locTs > 0 && remTs > 0 && locTs !== remTs) {
+              if (locTs < remTs) { winnerSku = locSku; winnerTs = locTs; loserSku = remSku; }
+              else { winnerSku = remSku; winnerTs = remTs; loserSku = locSku; }
+            } else if (locSku < remSku) {
+              winnerSku = locSku; winnerTs = locTs; loserSku = remSku;
+            } else {
+              winnerSku = remSku; winnerTs = remTs; loserSku = locSku;
+            }
+            milestoneChoices[stageKey] = winnerSku;
+            milestoneChoiceMeta[stageKey] = { sku: winnerSku, chosenAt: winnerTs };
+            losingChoiceSkus.add(loserSku);
+          }
+        }
+      });
+
+      const milestones = Array.from(new Set([...sLoc.claimedMilestones, ...sRem.claimedMilestones])).sort();
+      const purchasedSet = new Set([
+        ...(sLoc.purchasedSkus || []),
+        ...(sRem.purchasedSkus || []),
+        ...(Array.isArray(extraPurchasedSkus) ? extraPurchasedSkus : [])
+      ]);
+      const winnerStarterSet = new Set(Object.values(starters).filter(Boolean));
+      const winnerChoiceSet = new Set(Object.values(milestoneChoices).filter(Boolean));
+      const autoMilestoneSet = new Set(milestones);
+      const losingAllSkus = new Set();
+      losingStarterSkus.forEach((lSku) => {
+        if (!purchasedSet.has(lSku) && !winnerStarterSet.has(lSku) && !winnerChoiceSet.has(lSku) && !autoMilestoneSet.has(lSku)) {
+          losingAllSkus.add(lSku);
+        }
+      });
+      losingChoiceSkus.forEach((lSku) => {
+        if (!purchasedSet.has(lSku) && !winnerStarterSet.has(lSku) && !winnerChoiceSet.has(lSku) && !autoMilestoneSet.has(lSku)) {
+          losingAllSkus.add(lSku);
+        }
+      });
+
+      const ownedSet = new Set([...sLoc.ownedSkus, ...sRem.ownedSkus]);
+      losingAllSkus.forEach((lSku) => ownedSet.delete(lSku));
+      purchasedSet.forEach((pSku) => ownedSet.add(pSku));
+      winnerStarterSet.forEach((wSku) => ownedSet.add(wSku));
+      winnerChoiceSet.forEach((wSku) => ownedSet.add(wSku));
+      autoMilestoneSet.forEach((mSku) => ownedSet.add(mSku));
+      const owned = Array.from(ownedSet).sort();
+      const purchased = Array.from(purchasedSet).sort();
+
+      // P0-3: Per-slot equippedMeta tombstones so unequip (sku: null) is NEVER resurrected by older state
+      const allSlots = new Set([
+        ...Object.keys(sLoc.equipped || {}),
+        ...Object.keys(sRem.equipped || {}),
+        ...Object.keys(sLoc.equippedMeta || {}),
+        ...Object.keys(sRem.equippedMeta || {})
+      ]);
+      const mergedEquipped = {};
+      const mergedEquippedMeta = {};
+      allSlots.forEach((slot) => {
+        const locM = sLoc.equippedMeta[slot] || (sLoc.equipped[slot] ? { sku: sLoc.equipped[slot], updatedAt: 0 } : null);
+        const remM = sRem.equippedMeta[slot] || (sRem.equipped[slot] ? { sku: sRem.equipped[slot], updatedAt: 0 } : null);
+        let chosen = null;
+        if (locM && !remM) chosen = locM;
+        else if (!locM && remM) chosen = remM;
+        else if (locM && remM) {
+          if (locM.updatedAt !== remM.updatedAt) {
+            chosen = locM.updatedAt > remM.updatedAt ? locM : remM;
+          } else {
+            chosen = newerIsIncoming ? remM : locM;
+          }
+        }
+        if (chosen) {
+          if (chosen.sku && losingAllSkus.has(chosen.sku)) {
+            mergedEquippedMeta[slot] = { sku: null, updatedAt: Math.max(chosen.updatedAt || 0, Date.now()) };
+          } else {
+            mergedEquippedMeta[slot] = { sku: chosen.sku, updatedAt: chosen.updatedAt || 0 };
+            if (chosen.sku && ownedSet.has(chosen.sku)) {
+              mergedEquipped[slot] = chosen.sku;
+            }
+          }
+        }
+      });
+
+      const stamps = Object.assign({}, sLoc.stampsByDate, sRem.stampsByDate);
+      const minDone = Object.assign({}, sLoc.minDoneByDate, sRem.minDoneByDate);
+      const reqGoal = Object.assign({}, sLoc.requiredGoalByDate, sRem.requiredGoalByDate);
+      const startDates = [sLoc.startDate, sRem.startDate].filter(isValidLocalDateStr).sort();
+
+      // P1 (v2.7.8): Tombstone union + competitive pending loser retirement
+      const appliedAdjSet = new Set([
+        ...(sLoc.appliedWeeklyAdjustmentIds || []),
+        ...(sRem.appliedWeeklyAdjustmentIds || [])
+      ]);
+      const pLoc = sLoc.pendingWeeklyAdjustment;
+      const pRem = sRem.pendingWeeklyAdjustment;
+      const pLocAlive = pLoc && !appliedAdjSet.has(getWeeklyAdjustmentId(pLoc)) ? pLoc : null;
+      const pRemAlive = pRem && !appliedAdjSet.has(getWeeklyAdjustmentId(pRem)) ? pRem : null;
+      let mergedPendingAdj = null;
+      if (pLocAlive && !pRemAlive) mergedPendingAdj = pLocAlive;
+      else if (!pLocAlive && pRemAlive) mergedPendingAdj = pRemAlive;
+      else if (pLocAlive && pRemAlive) {
+        const tLoc = Number(pLocAlive.scheduledAtMs) || Date.parse(pLocAlive.scheduledAt || '') || 0;
+        const tRem = Number(pRemAlive.scheduledAtMs) || Date.parse(pRemAlive.scheduledAt || '') || 0;
+        const idLoc = getWeeklyAdjustmentId(pLocAlive) || JSON.stringify(pLocAlive);
+        const idRem = getWeeklyAdjustmentId(pRemAlive) || JSON.stringify(pRemAlive);
+        let winnerIsRem = false;
+        if (tLoc !== tRem) {
+          winnerIsRem = tRem > tLoc;
+        } else if (idLoc !== idRem) {
+          winnerIsRem = idRem > idLoc;
+        } else {
+          winnerIsRem = Boolean(newerIsIncoming);
+        }
+        mergedPendingAdj = winnerIsRem ? pRemAlive : pLocAlive;
+        const loserId = winnerIsRem ? getWeeklyAdjustmentId(pLocAlive) : getWeeklyAdjustmentId(pRemAlive);
+        const winnerId = winnerIsRem ? getWeeklyAdjustmentId(pRemAlive) : getWeeklyAdjustmentId(pLocAlive);
+        if (loserId && loserId !== winnerId) {
+          appliedAdjSet.add(loserId);
+        }
+      }
+
+      // P1 (v2.7.8): Reservation-rank precedence for activePreset (prevents late apply of older reservation A from overwriting newer B, and keeps AB===BA)
+      const getAdjRank = (ap) => {
+        const la = ap && ap.lastWeeklyAdjustment;
+        if (!la || typeof la !== 'object') return null;
+        return {
+          week: String(la.effectiveWeekStart || ''),
+          scheduledAtMs: Number(la.scheduledAtMs) || Date.parse(la.scheduledAt || '') || 0,
+          id: String(la.id || '')
+        };
+      };
+      let mergedActivePreset = null;
+      if (sLoc.activePreset && !sRem.activePreset) mergedActivePreset = sLoc.activePreset;
+      else if (!sLoc.activePreset && sRem.activePreset) mergedActivePreset = sRem.activePreset;
+      else if (sLoc.activePreset && sRem.activePreset) {
+        const rLoc = getAdjRank(sLoc.activePreset);
+        const rRem = getAdjRank(sRem.activePreset);
+        if (rLoc && rRem && (rLoc.week !== rRem.week || rLoc.scheduledAtMs !== rRem.scheduledAtMs || rLoc.id !== rRem.id)) {
+          if (rLoc.week !== rRem.week) mergedActivePreset = rRem.week > rLoc.week ? sRem.activePreset : sLoc.activePreset;
+          else if (rLoc.scheduledAtMs !== rRem.scheduledAtMs) mergedActivePreset = rRem.scheduledAtMs > rLoc.scheduledAtMs ? sRem.activePreset : sLoc.activePreset;
+          else mergedActivePreset = rRem.id > rLoc.id ? sRem.activePreset : sLoc.activePreset;
+        } else {
+          const apLocTs = getPresetUpdatedAtMs(sLoc.activePreset);
+          const apRemTs = getPresetUpdatedAtMs(sRem.activePreset);
+          if (apLocTs !== apRemTs) mergedActivePreset = apRemTs > apLocTs ? sRem.activePreset : sLoc.activePreset;
+          else {
+            const kLoc = JSON.stringify([sLoc.activePreset.presetId || '', sLoc.activePreset.recognizedDaysGoal || 0, rLoc ? rLoc.id : '']);
+            const kRem = JSON.stringify([sRem.activePreset.presetId || '', sRem.activePreset.recognizedDaysGoal || 0, rRem ? rRem.id : '']);
+            if (kLoc !== kRem) mergedActivePreset = kRem > kLoc ? sRem.activePreset : sLoc.activePreset;
+            else mergedActivePreset = newerIsIncoming ? sRem.activePreset : sLoc.activePreset;
+          }
+        }
+      }
+      const compareAdjRank = (a, b) => {
+        if (!a && !b) return 0;
+        if (a && !b) return 1;
+        if (!a && b) return -1;
+        if (a.week !== b.week) return a.week > b.week ? 1 : -1;
+        if (a.scheduledAtMs !== b.scheduledAtMs) return a.scheduledAtMs > b.scheduledAtMs ? 1 : -1;
+        if (a.id !== b.id) return a.id > b.id ? 1 : -1;
+        return 0;
+      };
+      if (mergedActivePreset && mergedActivePreset.lastWeeklyAdjustment && mergedActivePreset.lastWeeklyAdjustment.id) {
+        appliedAdjSet.add(String(mergedActivePreset.lastWeeklyAdjustment.id));
+      }
+      // P1 (v2.7.9): Compare applied lastWeeklyAdjustment vs pendingWeeklyAdjustment by (week, scheduledAtMs, id).
+      // If an equal-or-newer reservation for the same (or later) week is already applied, retire stale pending so it never reverts next day.
+      // Preserve genuinely newer pending for the same week and any future-week pending.
+      if (mergedPendingAdj && mergedActivePreset && mergedActivePreset.lastWeeklyAdjustment) {
+        const aRank = getAdjRank(mergedActivePreset);
+        const pRank = {
+          week: String(mergedPendingAdj.effectiveWeekStart || ''),
+          scheduledAtMs: Number(mergedPendingAdj.scheduledAtMs) || Date.parse(mergedPendingAdj.scheduledAt || '') || 0,
+          id: getWeeklyAdjustmentId(mergedPendingAdj) || ''
+        };
+        if (aRank && aRank.week && pRank.week && compareAdjRank(aRank, pRank) >= 0) {
+          if (pRank.id) appliedAdjSet.add(pRank.id);
+          mergedPendingAdj = null;
+        }
+      }
+
+      const mergedWeeklyAdjEffects = {};
+      const allEffIds = new Set([
+        ...Object.keys(sLoc.weeklyAdjEffects || {}),
+        ...Object.keys(sRem.weeklyAdjEffects || {})
+      ]);
+      Array.from(allEffIds).sort().forEach((eid) => {
+        const eLoc = sLoc.weeklyAdjEffects && sLoc.weeklyAdjEffects[eid];
+        const eRem = sRem.weeklyAdjEffects && sRem.weeklyAdjEffects[eid];
+        if (eLoc && !eRem) mergedWeeklyAdjEffects[eid] = Object.assign({}, eLoc);
+        else if (!eLoc && eRem) mergedWeeklyAdjEffects[eid] = Object.assign({}, eRem);
+        else if (eLoc && eRem) {
+          const tLoc = Date.parse(eLoc.appliedAt || '') || 0;
+          const tRem = Date.parse(eRem.appliedAt || '') || 0;
+          mergedWeeklyAdjEffects[eid] = Object.assign({}, tRem >= tLoc ? eRem : eLoc);
+        }
+      });
+
+      const mergedManualMissionEdits = {};
+      const allManIds = new Set([
+        ...Object.keys(sLoc.manualMissionEdits || {}),
+        ...Object.keys(sRem.manualMissionEdits || {})
+      ]);
+      Array.from(allManIds).sort().forEach((mid) => {
+        const mLoc = sLoc.manualMissionEdits && sLoc.manualMissionEdits[mid];
+        const mRem = sRem.manualMissionEdits && sRem.manualMissionEdits[mid];
+        if (mLoc && !mRem) mergedManualMissionEdits[mid] = Object.assign({}, mLoc);
+        else if (!mLoc && mRem) mergedManualMissionEdits[mid] = Object.assign({}, mRem);
+        else if (mLoc && mRem) {
+          const tLoc = Date.parse(mLoc.updatedAt || '') || 0;
+          const tRem = Date.parse(mRem.updatedAt || '') || 0;
+          if (tRem !== tLoc) mergedManualMissionEdits[mid] = Object.assign({}, tRem > tLoc ? mRem : mLoc);
+          else if (mRem.deleted !== mLoc.deleted) mergedManualMissionEdits[mid] = Object.assign({}, mRem.deleted ? mRem : mLoc);
+          else mergedManualMissionEdits[mid] = Object.assign({}, newerIsIncoming ? mRem : mLoc);
+        }
+      });
+
+      merged.season90 = {
+        optedIn: Boolean(sLoc.optedIn || sRem.optedIn),
+        startDate: startDates[0] || '',
+        ownedSkus: owned,
+        purchasedSkus: purchased,
+        equipped: mergedEquipped,
+        equippedMeta: mergedEquippedMeta,
+        favoriteSku: sPrimary.favoriteSku || sSecondary.favoriteSku || '',
+        claimedMilestones: milestones,
+        claimedStarterChoices: starters,
+        starterChoiceMeta: starterMeta,
+        claimedMilestoneChoices: milestoneChoices,
+        milestoneChoiceMeta: milestoneChoiceMeta,
+        minDoneByDate: minDone,
+        requiredGoalByDate: reqGoal,
+        pendingWeeklyAdjustment: mergedPendingAdj,
+        appliedWeeklyAdjustmentIds: Array.from(appliedAdjSet).sort(),
+        weeklyAdjEffects: mergedWeeklyAdjEffects,
+        manualMissionEdits: mergedManualMissionEdits,
+        stampsByDate: stamps,
+        activePreset: mergedActivePreset
+      };
+    }
+    return JSON.stringify(merged);
+  }
+
+  function getKidSeason90State(kidId) {
+    const kid = getKid(kidId);
+    if (!kid) return defaultSeason90SubState();
+    const av = parseAvatarState(kid.avatar_state) || {};
+    const s90 = normalizeSeason90SubState(av.season90);
+    const ledgerPurchased = getKidLedgerPurchasedSkus(kidId);
+    if (ledgerPurchased.length > 0) {
+      const pSet = new Set([...s90.purchasedSkus, ...ledgerPurchased]);
+      const oSet = new Set([...s90.ownedSkus, ...ledgerPurchased]);
+      s90.purchasedSkus = Array.from(pSet).sort();
+      s90.ownedSkus = Array.from(oSet).sort();
+    }
+    return s90;
+  }
+
+  function writeKidSeason90StateInMemory(kidId, s90) {
+    const kid = getKid(kidId);
+    if (!kid) return false;
+    const av = parseAvatarState(kid.avatar_state) || {};
+    av.season90 = normalizeSeason90SubState(s90);
+    av.avatar_rev = (Number(av.avatar_rev) || 0) + 1;
+    av.updatedAt = Math.max(Number(av.updatedAt) || 0, Date.now());
+    kid.avatar_state = JSON.stringify(av);
+    kid.updated_at = new Date().toISOString();
+    return true;
+  }
+
+  // P1-1: Explicit opt-in for existing kids (never auto-start or retroactively count old cards)
+  function optInSeason90(kidId, startDateOverride) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const startDate = (startDateOverride && isValidLocalDateStr(String(startDateOverride)))
+      ? String(startDateOverride)
+      : formatDateLocal(new Date());
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+    const s90 = getKidSeason90State(kidId);
+    s90.optedIn = true;
+    if (!s90.startDate) s90.startDate = startDate;
+    writeKidSeason90StateInMemory(kidId, s90);
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, optedIn: true, startDate: s90.startDate };
+  }
+
+  function getCoinDateStr(coinRow) {
+    if (coinRow && typeof coinRow.meta_date === 'string' && isValidLocalDateStr(coinRow.meta_date)) {
+      return coinRow.meta_date;
+    }
+    if (coinRow && typeof coinRow.ref_id === 'string' && coinRow.ref_id.startsWith('min_')) {
+      const d = coinRow.ref_id.slice(4);
+      if (isValidLocalDateStr(d)) return d;
+    }
+    if (coinRow && coinRow.ref_id) {
+      const card = state.day_card.find((c) => c.id === coinRow.ref_id);
+      if (card && isValidLocalDateStr(card.date)) return card.date;
+    }
+    if (coinRow && coinRow.created_at) {
+      const dt = new Date(coinRow.created_at);
+      if (!isNaN(dt.getTime())) return formatDateLocal(dt);
+    }
+    return '';
+  }
+
+  function getEarnedCoinsForDateByKind(kidId, dateStr, kind) {
+    return state.coin
+      .filter((c) => c.kid_id === kidId && c.kind === kind && Number(c.delta) > 0 && getCoinDateStr(c) === dateStr)
+      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
+  }
+
+  function getEarnedCoinsForWeekByKind(kidId, weekStartStr, kind) {
+    return state.coin
+      .filter((c) => {
+        if (c.kid_id !== kidId || c.kind !== kind || Number(c.delta) <= 0) return false;
+        const d = getCoinDateStr(c);
+        return d && getWeekStartForDateStr(d) === weekStartStr;
+      })
+      .reduce((s, c) => s + (Number(c.delta) || 0), 0);
+  }
+
+  function getEarnedCoinsForDate(kidId, dateStr) {
+    return getEarnedCoinsForDateByKind(kidId, dateStr, 'block') + getEarnedCoinsForDateByKind(kidId, dateStr, 'minimum');
+  }
+
+  function getEarnedCoinsForWeek(kidId, weekStartStr) {
+    return getEarnedCoinsForWeekByKind(kidId, weekStartStr, 'block') + getEarnedCoinsForWeekByKind(kidId, weekStartStr, 'minimum');
+  }
+
+  // P0-2: Exact 9+1 / 45+5 planned vs minimum allowance (minimum uses separate +1/day, +5/week allowance)
+  function computeAllowedSeason90Earn(kidId, dateStr, requestedDelta, kind) {
+    const req = Math.round(Number(requestedDelta) || 0);
+    if (req <= 0) return 0;
+    const rewardKind = kind === 'minimum' ? 'minimum' : 'block';
+    const weekStart = getWeekStartForDateStr(dateStr);
+
+    if (rewardKind === 'minimum') {
+      const minDailyUsed = getEarnedCoinsForDateByKind(kidId, dateStr, 'minimum');
+      const allowedDay = Math.max(0, 1 - minDailyUsed);
+      const s90Min = getKidSeason90State(kidId);
+      // Legacy non-opted-in homes keep v2.6.7 +1C/day without 5/week cap
+      if (!s90Min.optedIn) {
+        return Math.max(0, Math.min(req, allowedDay));
+      }
+      const minWeekUsed = getEarnedCoinsForWeekByKind(kidId, weekStart, 'minimum');
+      const allowedWeek = Math.max(0, 5 - minWeekUsed);
+      return Math.max(0, Math.min(req, allowedDay, allowedWeek));
+    }
+
+    const s90 = getKidSeason90State(kidId);
+    if (!s90.activePreset) return req;
+    const dailyCap = Number(s90.activePreset.dailyPlannedCap);
+    const weeklyCap = Number(s90.activePreset.weeklyPlannedCap);
+    let allowed = req;
+    if (Number.isFinite(dailyCap) && dailyCap > 0) {
+      const dailyUsed = getEarnedCoinsForDateByKind(kidId, dateStr, 'block');
+      allowed = Math.min(allowed, Math.max(0, dailyCap - dailyUsed));
+    }
+    if (Number.isFinite(weeklyCap) && weeklyCap > 0) {
+      const weekUsed = getEarnedCoinsForWeekByKind(kidId, weekStart, 'block');
+      allowed = Math.min(allowed, Math.max(0, weeklyCap - weekUsed));
+    }
+    return Math.max(0, allowed);
+  }
+
+  function getSeason90ElapsedWeek(startDateStr, refDateStr) {
+    if (!isValidLocalDateStr(startDateStr) || !isValidLocalDateStr(refDateStr)) return 0;
+    const d0 = parseDateLocal(startDateStr);
+    const d1 = parseDateLocal(refDateStr);
+    const diffDays = Math.floor((d1.getTime() - d0.getTime()) / 86400000);
+    if (diffDays < 0) return 0;
+    return Math.floor(diffDays / 7) + 1;
+  }
+
+  function getSeason90DayStatus(kidId, dateStr) {
+    const d = isValidLocalDateStr(dateStr) ? dateStr : formatDateLocal(new Date());
+    const s90 = getKidSeason90State(kidId);
+    const doneCards = state.day_card.filter((c) => c.kid_id === kidId && c.date === d && c.status === 'done');
+    const reqMissions = state.mission.filter((m) => m.kid_id === kidId && m.active && !m.deleted && m.required);
+    const configuredReqTarget = (s90.activePreset && Number(s90.activePreset.requiredMissionsPerDay)) || 0;
+    const reqTarget = reqMissions.length > 0
+      ? (configuredReqTarget > 0 ? Math.min(configuredReqTarget, reqMissions.length) : Math.min(reqMissions.length, 2))
+      : (configuredReqTarget > 0 ? configuredReqTarget : 1);
+    const doneReqCount = doneCards.filter((c) => {
+      const m = state.mission.find((x) => x.id === c.mission_id);
+      return m ? Boolean(m.required) : true;
+    }).length;
+    const minDone = getNetCoinsForRef(kidId, `min_${d}`) > 0 || Boolean(s90.minDoneByDate && s90.minDoneByDate[d]);
+    const requiredMet = doneReqCount >= reqTarget && reqTarget > 0;
+    const isActivityDay = Boolean(s90.stampsByDate && s90.stampsByDate[d]) || doneCards.length > 0 || minDone;
+    return {
+      date: d,
+      minDone,
+      completedPlannedCount: doneCards.length,
+      doneRequiredCount: doneReqCount,
+      requiredTarget: reqTarget,
+      requiredMet,
+      isActivityDay
+    };
+  }
+
+  function recordSeason90ActivityStamp(kidId, dateStr, sourceKind) {
+    if (!isValidLocalDateStr(dateStr)) return false;
+    const s90 = getKidSeason90State(kidId);
+    // P1-1: Existing kids who never opted in do not silently start Season 90
+    if (!s90.optedIn && !s90.startDate) return false;
+    if (s90.startDate && dateStr < s90.startDate) return false;
+
+    let changed = false;
+    if (!s90.startDate) {
+      s90.startDate = dateStr;
+      changed = true;
+    }
+    const dayStatus = getSeason90DayStatus(kidId, dateStr);
+    if (dayStatus.requiredMet && (!s90.requiredGoalByDate || !s90.requiredGoalByDate[dateStr])) {
+      if (!s90.requiredGoalByDate) s90.requiredGoalByDate = {};
+      s90.requiredGoalByDate[dateStr] = true;
+      changed = true;
+    }
+    if (!s90.stampsByDate[dateStr]) {
+      s90.stampsByDate[dateStr] = true;
+      changed = true;
+    }
+
+    // P1-1: 13-week free milestones require BOTH elapsed calendar week AND cumulative active days
+    const validStamps = Object.keys(s90.stampsByDate).filter((d) => d >= s90.startDate);
+    const totalStamps = validStamps.length;
+    const elapsedWeek = getSeason90ElapsedWeek(s90.startDate, dateStr);
+    if (season90CatalogCache && Array.isArray(season90CatalogCache.items)) {
+      const freeMilestones = season90CatalogCache.items
+        .filter((it) => it.kind === 'free_milestone' && it.price === 0 && it.week >= 1 && it.week <= 13)
+        .sort((a, b) => a.week - b.week);
+      freeMilestones.forEach((m) => {
+        const neededDays = m.week === 1 ? 1 : (m.week - 1) * 3;
+        if (elapsedWeek >= m.week && totalStamps >= neededDays && !s90.claimedMilestones.includes(m.sku)) {
+          s90.claimedMilestones.push(m.sku);
+          if (!s90.ownedSkus.includes(m.sku)) s90.ownedSkus.push(m.sku);
+          changed = true;
+        }
+      });
+    }
+    if (changed) writeKidSeason90StateInMemory(kidId, s90);
+    return changed;
+  }
+
+  // Strict Season 90 reward grant API (identical validation & 9+1/45+5 caps)
+  function grantSeason90Reward(kidId, params) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    if (!params || typeof params !== 'object') return { ok: false, reason: 'invalid_params' };
+
+    const kind = params.kind === 'minimum' ? 'minimum' : 'block';
+    const dateStr = String(params.date || '');
+    if (!isValidLocalDateStr(dateStr)) return { ok: false, reason: 'invalid_date' };
+
+    const s90 = getKidSeason90State(kidId);
+    if (s90.optedIn && s90.startDate && dateStr < s90.startDate) {
+      return { ok: false, reason: 'before_season_start' };
+    }
+    const todayStr = formatDateLocal(new Date());
+    if (dateStr > todayStr) {
+      return { ok: false, reason: 'future_date_rejected' };
+    }
+    if (kind === 'minimum' && dateStr !== todayStr) {
+      return { ok: false, reason: 'today_only_minimum' };
+    }
+
+    const amount = Number(params.amount);
+    if (!Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0) {
+      return { ok: false, reason: 'invalid_amount' };
+    }
+
+    let refId = '';
+    let note = '';
+    if (kind === 'block') {
+      const card = state.day_card.find((c) => c.id === params.cardId && c.kid_id === kidId && c.home_id === kid.home_id);
+      if (!card) return { ok: false, reason: 'card_not_found' };
+      if (card.status !== 'done') return { ok: false, reason: 'card_not_completed' };
+      if (String(card.date) !== dateStr) return { ok: false, reason: 'card_date_mismatch' };
+      if (card.mission_id) {
+        const mExists = state.mission.some((m) => m.id === card.mission_id && m.home_id === kid.home_id);
+        if (!mExists) return { ok: false, reason: 'mission_not_found' };
+      }
+      if (Number(card.coin_value) !== amount) return { ok: false, reason: 'amount_mismatch' };
+      refId = card.id;
+      note = card.title || '미션 완료';
+    } else {
+      if (amount !== 1) return { ok: false, reason: 'minimum_must_be_1' };
+      refId = `min_${dateStr}`;
+      note = `최소선 (${kid.min_minutes}분)`;
+    }
+
+    const evId = buildSeason90EventId(kind === 'minimum' ? 'min' : 'earn', kid.home_id, kidId, dateStr, refId);
+    if (state.coin.some((c) => c.id === evId) || getNetCoinsForRef(kidId, refId) > 0) {
+      return { ok: true, idempotent: true, granted: 0, eventId: evId };
+    }
+
+    const allowed = computeAllowedSeason90Earn(kidId, dateStr, amount, kind);
+    if (kind === 'block') {
+      const dailyCap = s90.activePreset ? Number(s90.activePreset.dailyPlannedCap) : (Number(params.dailyCap) || 0);
+      const weeklyCap = s90.activePreset ? Number(s90.activePreset.weeklyPlannedCap) : (Number(params.weeklyCap) || 0);
+      if (dailyCap > 0 && getEarnedCoinsForDateByKind(kidId, dateStr, 'block') + amount > dailyCap) {
+        return { ok: false, reason: 'daily_cap_exceeded' };
+      }
+      if (weeklyCap > 0 && getEarnedCoinsForWeekByKind(kidId, getWeekStartForDateStr(dateStr), 'block') + amount > weeklyCap) {
+        return { ok: false, reason: 'weekly_cap_exceeded' };
+      }
+    } else if (allowed < 1) {
+      const minDailyUsed = getEarnedCoinsForDateByKind(kidId, dateStr, 'minimum');
+      return { ok: false, reason: minDailyUsed >= 1 ? 'daily_cap_exceeded' : 'weekly_cap_exceeded' };
+    }
+
+    const snapCoinLen = state.coin.length;
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+
+    const hp = getHomePref(kid.home_id);
+    const coinRow = {
+      id: evId, home_id: kid.home_id, kid_id: kidId,
+      created_at: new Date().toISOString(), kind, delta: amount,
+      ref_id: refId, note, device: hp.deviceName || '우리 집 기기',
+      meta_date: dateStr
+    };
+    state.coin.push(coinRow);
+    recordSeason90ActivityStamp(kidId, dateStr);
+
+    const saved = save([{ table: 'coin', row: coinRow }, { table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      state.coin.length = snapCoinLen;
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, idempotent: false, granted: amount, eventId: evId, coin: coinRow };
+  }
+
+  function getPendingCoins(kidId) {
+    return state.day_card
+      .filter((c) => c.kid_id === kidId && c.status === 'pending_review')
+      .reduce((s, c) => s + Math.max(0, Number(c.coin_value) || 0), 0);
+  }
+
+  // P1-1: Starter requires opt-in + 3 DISTINCT valid activity days after startDate
+  function getStarterFreeStatus(kidId) {
+    const kid = getKid(kidId);
+    const s90 = getKidSeason90State(kidId);
+    const distinctActiveDays = s90.optedIn
+      ? Object.keys(s90.stampsByDate || {}).filter((d) => isValidLocalDateStr(d) && (!s90.startDate || d >= s90.startDate)).length
+      : 0;
+    const cat = season90CatalogCache;
+    const optsMap = (cat && cat.starterChoiceOptions) || {
+      first_completion: ['season90_st_hat', 'season90_st_badge'],
+      third_activity: ['season90_st_scarf', 'season90_st_lamp']
+    };
+    const resolveOpts = (skus) => skus.map((sku) => (cat && cat.items ? cat.items.find((it) => it.sku === sku) : null)).filter(Boolean);
+    return {
+      kidId,
+      optedIn: Boolean(s90.optedIn),
+      startDate: s90.startDate || '',
+      distinctActiveDays,
+      totalActivities: distinctActiveDays,
+      firstCompletion: {
+        stage: 'first_completion',
+        eligible: !!kid && !!s90.optedIn && distinctActiveDays >= 1,
+        claimed: !!s90.claimedStarterChoices.first_completion,
+        claimedSku: s90.claimedStarterChoices.first_completion || '',
+        options: resolveOpts(optsMap.first_completion || [])
+      },
+      thirdActivity: {
+        stage: 'third_activity',
+        eligible: !!kid && !!s90.optedIn && distinctActiveDays >= 3,
+        claimed: !!s90.claimedStarterChoices.third_activity,
+        claimedSku: s90.claimedStarterChoices.third_activity || '',
+        options: resolveOpts(optsMap.third_activity || [])
+      }
+    };
+  }
+
+  function claimStarterFreeReward(kidId, stage, chosenSku, autoEquip = true) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    if (stage !== 'first_completion' && stage !== 'third_activity') {
+      return { ok: false, reason: 'invalid_stage' };
+    }
+    if (!season90CatalogCache || !Array.isArray(season90CatalogCache.items)) {
+      return { ok: false, reason: 'catalog_not_loaded' };
+    }
+    const status = getStarterFreeStatus(kidId);
+    const stInfo = stage === 'first_completion' ? status.firstCompletion : status.thirdActivity;
+    if (!stInfo.eligible) return { ok: false, reason: 'not_eligible' };
+    if (stInfo.claimed) return { ok: false, reason: 'already_claimed', claimedSku: stInfo.claimedSku };
+    const validItem = stInfo.options.find((it) => it.sku === chosenSku);
+    if (!validItem) return { ok: false, reason: 'invalid_starter_sku' };
+
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+    const s90 = getKidSeason90State(kidId);
+    const nowMs = Date.now();
+    s90.claimedStarterChoices[stage] = chosenSku;
+    s90.starterChoiceMeta[stage] = { sku: chosenSku, chosenAt: nowMs };
+    if (!s90.ownedSkus.includes(chosenSku)) s90.ownedSkus.push(chosenSku);
+    if (autoEquip && validItem.slot) {
+      s90.equipped[validItem.slot] = chosenSku;
+      s90.equippedMeta[validItem.slot] = { sku: chosenSku, updatedAt: nowMs };
+    }
+    writeKidSeason90StateInMemory(kidId, s90);
+
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, stage, sku: chosenSku, item: validItem, equipped: !!autoEquip };
+  }
+
+  function equipSeason90Item(kidId, sku) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    if (!season90CatalogCache) return { ok: false, reason: 'catalog_not_loaded' };
+    const item = season90CatalogCache.items.find((it) => it.sku === sku);
+    if (!item) return { ok: false, reason: 'sku_not_found' };
+    const s90 = getKidSeason90State(kidId);
+    if (!s90.ownedSkus.includes(sku)) return { ok: false, reason: 'not_owned' };
+
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+    const slot = item.slot || 'prop';
+    s90.equipped[slot] = sku;
+    s90.equippedMeta[slot] = { sku, updatedAt: Date.now() };
+    writeKidSeason90StateInMemory(kidId, s90);
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, slot, sku };
+  }
+
+  function unequipSeason90Slot(kidId, slot) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+    const s90 = getKidSeason90State(kidId);
+    delete s90.equipped[slot];
+    // P0-3: Write explicit null tombstone so older remote sync cannot resurrect unequipped slot
+    s90.equippedMeta[slot] = { sku: null, updatedAt: Date.now() };
+    writeKidSeason90StateInMemory(kidId, s90);
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, slot };
+  }
+
+  function setFavoriteSeason90Goal(kidId, sku) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const s90 = getKidSeason90State(kidId);
+    if (sku && season90CatalogCache && !season90CatalogCache.items.some((it) => it.sku === sku)) {
+      return { ok: false, reason: 'sku_not_found' };
+    }
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+    s90.favoriteSku = sku || '';
+    writeKidSeason90StateInMemory(kidId, s90);
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, favoriteSku: s90.favoriteSku };
+  }
+
+  // P1-4: Non-pressuring recent-pace ETA for pinned favorite goal
+  function getFavoriteGoalPaceEta(kidId, refDateOverride) {
+    const s90 = getKidSeason90State(kidId);
+    if (!s90.favoriteSku || !season90CatalogCache || !Array.isArray(season90CatalogCache.items)) return null;
+    const item = season90CatalogCache.items.find((it) => it.sku === s90.favoriteSku);
+    if (!item) return null;
+    const kid = getKid(kidId);
+    const isSynced = Boolean(kid && canSync(kid.home_id));
+    const isPaid = !item.freeUnlock && Number(item.price || 0) > 0;
+    const balance = getCoinBalance(kidId);
+    const remaining = Math.max(0, Number(item.price || 0) - balance);
+    if (isSynced && isPaid) {
+      const syncLabel = remaining <= 0
+        ? '목표 코인 달성! (동기화 가정은 유료 상점 구매 보류 중 · 무료 성장판 보상은 정상 이용)'
+        : `동기화 가정 유료 구매 보류 중 · 목표 코인까지 ${remaining}C 남음`;
+      return { sku: item.sku, name: item.name, price: item.price, balance, remaining, blockedBySync: true, label: syncLabel };
+    }
+    if (remaining <= 0) {
+      return { sku: item.sku, name: item.name, price: item.price, balance, remaining: 0, blockedBySync: false, label: '지금 바로 교환할 수 있어요!' };
+    }
+    const refDt = (refDateOverride && isValidLocalDateStr(refDateOverride)) ? parseDateLocal(refDateOverride) : new Date();
+    const refStr = formatDateLocal(refDt);
+    const twoWeeksAgo = new Date(refDt.getTime() - 13 * 86400000);
+    const minStr = formatDateLocal(twoWeeksAgo);
+    const recentEarned = state.coin
+      .filter((c) => c.kid_id === kidId && (c.kind === 'block' || c.kind === 'minimum') && Number(c.delta) > 0)
+      .filter((c) => { const d = getCoinDateStr(c); return d >= minStr && d <= refStr; })
+      .reduce((s, c) => s + Number(c.delta || 0), 0);
+    const weeklyPace = recentEarned > 0 ? recentEarned / 2 : (s90.activePreset ? Math.max(5, Math.round(Number(s90.activePreset.weeklyPlannedCap || 15) * 0.6)) : 12);
+    const estWeeks = Math.max(1, Math.ceil(remaining / Math.max(1, weeklyPace)));
+    const label = estWeeks === 1
+      ? `지금 페이스대로 천천히 모으면 다음 주쯤 (${remaining}C 남음)`
+      : `지금 페이스대로 천천히 모으면 약 ${estWeeks}주쯤 (${remaining}C 남음)`;
+    return { sku: item.sku, name: item.name, price: item.price, balance, remaining, weeklyPace: Math.round(weeklyPace * 10) / 10, estWeeks, label };
+  }
+
+  // P1-3: Free milestone choice packs (2-3 visual choices per stage, permanent ownership, works in synced & offline homes)
+  // v2.7.4: Distinct decorative choice rewards per stage — zero overlap with starter_free or auto-owned free_milestone items
+  const FREE_MILESTONE_CHOICE_STAGES = [
+    { week: 1, title: '1주차 무료 꾸미기 선택', skus: ['season90_w01_a', 'season90_w01_b'] },
+    { week: 2, title: '2주차 무료 꾸미기 선택', skus: ['season90_w02_a', 'season90_w02_b'] },
+    { week: 4, title: '4주차 무료 꾸미기 선택', skus: ['season90_w04_a', 'season90_w04_b'] },
+    { week: 6, title: '6주차 무료 꾸미기 선택', skus: ['season90_w06_a', 'season90_w06_b'] },
+    { week: 8, title: '8주차 무료 꾸미기 선택', skus: ['season90_w08_a', 'season90_w08_b'] },
+    { week: 10, title: '10주차 무료 꾸미기 선택', skus: ['season90_w10_a', 'season90_w10_b'] },
+    { week: 13, title: '13주차 완주 무료 꾸미기 선택', skus: ['season90_w13_a', 'season90_w13_b', 'season90_w13_c'] }
+  ];
+
+  function getFreeMilestoneChoiceStatus(kidId) {
+    const s90 = getKidSeason90State(kidId);
+    const cat = season90CatalogCache;
+    const todayStr = formatDateLocal(new Date());
+    const validStamps = s90.optedIn ? Object.keys(s90.stampsByDate || {}).filter((d) => !s90.startDate || d >= s90.startDate).length : 0;
+    const elapsedWeek = s90.optedIn && s90.startDate ? Math.max(1, getSeason90ElapsedWeek(s90.startDate, todayStr)) : 0;
+    return FREE_MILESTONE_CHOICE_STAGES.map((st) => {
+      const neededDays = st.week === 1 ? 1 : (st.week - 1) * 3;
+      const eligible = Boolean(s90.optedIn && elapsedWeek >= st.week && validStamps >= neededDays);
+      const claimedSku = (s90.claimedMilestoneChoices && s90.claimedMilestoneChoices['w' + st.week]) || '';
+      const ownedSet = new Set([...(s90.ownedSkus || []), ...(s90.purchasedSkus || [])]);
+      const allOptions = st.skus.map((sku) => (cat && cat.items ? cat.items.find((it) => it.sku === sku) : null)).filter(Boolean);
+      const selectableOptions = allOptions.filter((it) => !ownedSet.has(it.sku));
+      const options = selectableOptions.length > 0 ? selectableOptions : allOptions;
+      return {
+        week: st.week, title: st.title, neededDays, eligible,
+        claimed: Boolean(claimedSku), claimedSku,
+        options, allOptions, allOptionsOwned: selectableOptions.length === 0 && allOptions.length > 0
+      };
+    });
+  }
+
+  function claimFreeMilestoneChoice(kidId, week, chosenSku, autoEquip = true) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const stages = getFreeMilestoneChoiceStatus(kidId);
+    const st = stages.find((x) => x.week === Number(week));
+    if (!st) return { ok: false, reason: 'invalid_stage' };
+    if (!st.eligible) return { ok: false, reason: 'not_eligible' };
+    if (st.claimed) return { ok: false, reason: 'already_claimed', claimedSku: st.claimedSku };
+    const validItem = st.options.find((it) => it.sku === chosenSku);
+    if (!validItem) {
+      const wasOwnedOption = (st.allOptions || []).some((it) => it.sku === chosenSku);
+      if (wasOwnedOption) return { ok: false, reason: 'already_owned_option', message: '이미 보유한 아이템이에요. 다른 무료 보상을 골라주세요.' };
+      return { ok: false, reason: 'invalid_choice_sku' };
+    }
+
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+    const s90 = getKidSeason90State(kidId);
+    const nowMs = Date.now();
+    if (!s90.claimedMilestoneChoices) s90.claimedMilestoneChoices = {};
+    if (!s90.milestoneChoiceMeta) s90.milestoneChoiceMeta = {};
+    s90.claimedMilestoneChoices['w' + st.week] = chosenSku;
+    s90.milestoneChoiceMeta['w' + st.week] = { sku: chosenSku, chosenAt: nowMs };
+    if (!s90.ownedSkus.includes(chosenSku)) s90.ownedSkus.push(chosenSku);
+    if (autoEquip && validItem.slot) {
+      s90.equipped[validItem.slot] = chosenSku;
+      s90.equippedMeta[validItem.slot] = { sku: chosenSku, updatedAt: Date.now() };
+    }
+    writeKidSeason90StateInMemory(kidId, s90);
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, week: st.week, sku: chosenSku, item: validItem, equipped: Boolean(autoEquip) };
+  }
+
+  // P0-3: Production purchase API — strictly blocks synced homes with zero client-injectable serverAdapter
+  function _executeSeason90Purchase(kidId, sku, opts, internalToken) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    if (!season90CatalogCache || !Array.isArray(season90CatalogCache.items)) {
+      return { ok: false, reason: 'catalog_not_loaded' };
+    }
+    const item = season90CatalogCache.items.find((it) => it.sku === sku);
+    if (!item) return { ok: false, reason: 'sku_not_found' };
+    if (item.freeUnlock || item.price <= 0) {
+      return { ok: false, reason: 'not_paid_item' };
+    }
+    const s90 = getKidSeason90State(kidId);
+    const evId = buildSeason90EventId('buy', kid.home_id, kidId, 'season90', sku);
+    if (s90.ownedSkus.includes(sku) || state.coin.some((c) => c.id === evId)) {
+      return { ok: false, duplicate: true, reason: 'already_owned', message: '이미 보유한 아이템이에요.' };
+    }
+
+    const isSyncedHome = canSync(kid.home_id);
+    if (isSyncedHome) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return {
+          ok: false, blocked: true, reason: 'offline_sync_purchase_blocked',
+          message: '오프라인 상태에서는 동기화 가정의 유료 구매를 확정할 수 없어요. 잔액과 소유권은 그대로 유지됩니다.'
+        };
+      }
+      if (internalToken !== INTERNAL_SERVER_PURCHASE_TOKEN) {
+        return {
+          ok: false, blocked: true, reason: 'sync_atomic_purchase_unsupported',
+          message: '동기화 연결 가정에서는 다기기 동시 구매 충돌을 막기 위해 서버 원자 결제 확인이 없는 유료 구매가 차단됩니다. 무료 보상·목표 고정·착용은 그대로 사용할 수 있어요.'
+        };
+      }
+    }
+
+    const balance = getCoinBalance(kidId);
+    if (balance < item.price) {
+      return { ok: false, reason: 'insufficient_balance', balance, price: item.price };
+    }
+
+    const snapCoinLen = state.coin.length;
+    const snapAvatar = kid.avatar_state;
+    const snapQueueLen = queue.length;
+
+    const hp = getHomePref(kid.home_id);
+    const coinRow = {
+      id: evId, home_id: kid.home_id, kid_id: kidId,
+      created_at: new Date().toISOString(), kind: 'season90_buy',
+      delta: -item.price, ref_id: sku,
+      note: `90일 상점: ${item.name}`, device: hp.deviceName || '우리 집 기기'
+    };
+    state.coin.push(coinRow);
+    if (!s90.purchasedSkus.includes(sku)) s90.purchasedSkus.push(sku);
+    if (!s90.ownedSkus.includes(sku)) s90.ownedSkus.push(sku);
+    if (s90.favoriteSku === sku) s90.favoriteSku = '';
+    if (opts && opts.autoEquip && item.slot) {
+      s90.equipped[item.slot] = sku;
+      s90.equippedMeta[item.slot] = { sku, updatedAt: Date.now() };
+    }
+    writeKidSeason90StateInMemory(kidId, s90);
+
+    const saved = save([{ table: 'coin', row: coinRow }, { table: 'kid', row: kid }], kid.home_id);
+    if (!saved) {
+      state.coin.length = snapCoinLen;
+      kid.avatar_state = snapAvatar;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, sku, item, spent: item.price, balanceAfter: getCoinBalance(kidId), eventId: evId };
+  }
+
+  function purchaseSeason90Item(kidId, sku, opts) {
+    // Production public API strictly forbids synced paid confirmation (no client-injectable adapter or receipt)
+    return _executeSeason90Purchase(kidId, sku, opts, null);
+  }
+
+  // ---- Strict Whitelist Preset Validation, Preview Diff, Conflict Choice & Atomic Apply ----
+  function isPlainObject(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+  }
+
+  function hasOnlyAllowedKeys(obj, allowedList) {
+    const allowed = new Set(allowedList);
+    const keys = Object.keys(obj);
+    const extra = keys.filter((k) => !allowed.has(k));
+    return { ok: extra.length === 0, extra };
+  }
+
+  function isFiniteInt(v) {
+    return typeof v === 'number' && Number.isFinite(v) && Number.isInteger(v);
+  }
+
+  const SENSITIVE_KEY_PATTERN = /(pin|password|secret|token|recovery|scripturl|familycode|email|phone|ledger|balance|home_?id|kid_?id|childname)/i;
+  const PII_OR_URL_VALUE_PATTERN = /(https?:\/\/|www\.|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|0\d{1,2}[-.\s]?\d{3,4}[-.\s]?\d{4})/i;
+
+  function scanForForbiddenValues(val, path) {
+    if (typeof val === 'number' && !Number.isFinite(val)) {
+      return `${path}: 유한하지 않은 숫자(NaN/Infinity)는 허용되지 않습니다.`;
+    }
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) {
+        const err = scanForForbiddenValues(val[i], `${path}[${i}]`);
+        if (err) return err;
+      }
+      return null;
+    }
+    if (val && typeof val === 'object') {
+      if (!isPlainObject(val)) return `${path}: 허용되지 않은 객체 형식입니다.`;
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (SENSITIVE_KEY_PATTERN.test(k)) {
+          return `${path}.${k}: 민감하거나 허용되지 않은 필드입니다.`;
+        }
+        const err = scanForForbiddenValues(val[k], `${path}.${k}`);
+        if (err) return err;
+      }
+    }
+    return null;
+  }
+
+  function validateSeason90Preset(rawInput) {
+    let raw = rawInput;
+    if (typeof rawInput === 'string') {
+      try { raw = JSON.parse(rawInput); } catch (_) {
+        return { ok: false, errors: ['JSON 형식이 올바르지 않습니다.'] };
+      }
+    }
+    const errors = [];
+    if (!isPlainObject(raw)) return { ok: false, errors: ['프리셋 최상위는 JSON 객체여야 합니다.'] };
+
+    const badValErr = scanForForbiddenValues(raw, 'root');
+    if (badValErr) errors.push(badValErr);
+
+    const topCheck = hasOnlyAllowedKeys(raw, ['format', 'schemaVersion', 'presetVersion', 'presetId', 'displayName', 'settings']);
+    if (!topCheck.ok) errors.push(`허용되지 않은 최상위 필드: ${topCheck.extra.join(', ')}`);
+
+    if (raw.format !== 'today-mission/reward-preset') errors.push('format은 today-mission/reward-preset 이어야 합니다.');
+    if (raw.schemaVersion !== 1) errors.push('schemaVersion은 1이어야 합니다.');
+    if (typeof raw.presetVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(raw.presetVersion)) errors.push('presetVersion 형식이 올바르지 않습니다.');
+    if (typeof raw.presetId !== 'string' || !/^[a-z0-9-]{3,48}$/.test(raw.presetId)) errors.push('presetId 형식이 올바르지 않습니다.');
+    if (typeof raw.displayName !== 'string' || raw.displayName.trim().length < 2 || raw.displayName.trim().length > 80) {
+      errors.push('displayName은 2~80자 문자열이어야 합니다.');
+    } else if (PII_OR_URL_VALUE_PATTERN.test(raw.displayName)) {
+      errors.push('displayName에 연락처·이메일·웹 주소는 넣을 수 없습니다.');
+    }
+
+    const st = raw.settings;
+    if (!isPlainObject(st)) {
+      errors.push('settings 객체가 필요합니다.');
+      return { ok: false, errors };
+    }
+    const stCheck = hasOnlyAllowedKeys(st, ['schedule', 'missions', 'budget', 'rewardPlan', 'parentReport']);
+    if (!stCheck.ok) errors.push(`허용되지 않은 settings 필드: ${stCheck.extra.join(', ')}`);
+
+    // schedule
+    const sch = st.schedule;
+    if (!isPlainObject(sch)) {
+      errors.push('settings.schedule 객체가 필요합니다.');
+    } else {
+      const schCheck = hasOnlyAllowedKeys(sch, ['days', 'recognizedDaysGoal', 'requiredMissionsPerDay', 'allowRescheduleWithinWeek']);
+      if (!schCheck.ok) errors.push(`허용되지 않은 schedule 필드: ${schCheck.extra.join(', ')}`);
+      if (!Array.isArray(sch.days) || sch.days.length < 1 || sch.days.length > 7) {
+        errors.push('schedule.days는 1~7개의 요일(1~7) 배열이어야 합니다.');
+      } else {
+        const daySet = new Set();
+        sch.days.forEach((d) => {
+          if (!isFiniteInt(d) || d < 1 || d > 7) errors.push(`유효하지 않은 요일 값: ${d}`);
+          daySet.add(d);
+        });
+        if (daySet.size !== sch.days.length) errors.push('schedule.days에 중복 요일이 있습니다.');
+        if (!isFiniteInt(sch.recognizedDaysGoal) || sch.recognizedDaysGoal < 1 || sch.recognizedDaysGoal > sch.days.length) {
+          errors.push('recognizedDaysGoal은 1 이상 schedule.days 길이 이하여야 합니다.');
+        }
+      }
+      if (!isFiniteInt(sch.requiredMissionsPerDay) || sch.requiredMissionsPerDay < 1 || sch.requiredMissionsPerDay > 8) {
+        errors.push('requiredMissionsPerDay는 1~8 정수여야 합니다.');
+      }
+      if (typeof sch.allowRescheduleWithinWeek !== 'boolean') errors.push('allowRescheduleWithinWeek는 불리언이어야 합니다.');
+    }
+
+    // missions
+    const missions = st.missions;
+    let missionCoinSum = 0;
+    let requiredMissionCount = 0;
+    if (!Array.isArray(missions) || missions.length < 1 || missions.length > 8) {
+      errors.push('settings.missions는 1~8개 배열이어야 합니다.');
+    } else {
+      const tplKeys = new Set();
+      missions.forEach((m, idx) => {
+        if (!isPlainObject(m)) { errors.push(`missions[${idx}]는 객체여야 합니다.`); return; }
+        const mc = hasOnlyAllowedKeys(m, ['templateKey', 'title', 'minutes', 'coins', 'required', 'completionPolicy']);
+        if (!mc.ok) errors.push(`missions[${idx}] 허용되지 않은 필드: ${mc.extra.join(', ')}`);
+        if (typeof m.templateKey !== 'string' || !/^[a-zA-Z0-9_-]{2,40}$/.test(m.templateKey)) {
+          errors.push(`missions[${idx}].templateKey 형식이 올바르지 않습니다.`);
+        } else if (tplKeys.has(m.templateKey)) {
+          errors.push(`중복된 templateKey: ${m.templateKey}`);
+        } else {
+          tplKeys.add(m.templateKey);
+        }
+        if (typeof m.title !== 'string' || m.title.trim().length < 1 || m.title.trim().length > 60) {
+          errors.push(`missions[${idx}].title은 1~60자 문자열이어야 합니다.`);
+        } else if (PII_OR_URL_VALUE_PATTERN.test(m.title)) {
+          errors.push(`missions[${idx}].title에 연락처·이메일·웹 주소는 넣을 수 없습니다.`);
+        }
+        if (!isFiniteInt(m.minutes) || m.minutes < 1 || m.minutes > 120) {
+          errors.push(`missions[${idx}].minutes는 1~120 정수여야 합니다.`);
+        }
+        if (!isFiniteInt(m.coins) || m.coins < 1 || m.coins > 20) {
+          errors.push(`missions[${idx}].coins는 1~20 정수여야 합니다.`);
+        } else {
+          missionCoinSum += m.coins;
+        }
+        if (typeof m.required !== 'boolean') errors.push(`missions[${idx}].required는 불리언이어야 합니다.`);
+        else if (m.required) requiredMissionCount++;
+        if (!['inherit', 'self', 'parent'].includes(m.completionPolicy)) {
+          errors.push(`missions[${idx}].completionPolicy는 inherit/self/parent 중 하나여야 합니다.`);
+        }
+      });
+      if (sch && isFiniteInt(sch.requiredMissionsPerDay) && sch.requiredMissionsPerDay > requiredMissionCount) {
+        errors.push(`requiredMissionsPerDay(${sch.requiredMissionsPerDay})가 필수 미션 수(${requiredMissionCount})보다 클 수 없습니다.`);
+      }
+    }
+
+    // budget
+    const bud = st.budget;
+    if (!isPlainObject(bud)) {
+      errors.push('settings.budget 객체가 필요합니다.');
+    } else {
+      const bc = hasOnlyAllowedKeys(bud, ['dailyPlannedCap', 'weeklyPlannedCap', 'moneyBudgetKRW']);
+      if (!bc.ok) errors.push(`허용되지 않은 budget 필드: ${bc.extra.join(', ')}`);
+      if (!isFiniteInt(bud.dailyPlannedCap) || bud.dailyPlannedCap < 1 || bud.dailyPlannedCap > 30) {
+        errors.push('dailyPlannedCap은 1~30 정수여야 합니다.');
+      } else if (missionCoinSum > bud.dailyPlannedCap) {
+        errors.push(`미션 코인 합계(${missionCoinSum})가 dailyPlannedCap(${bud.dailyPlannedCap})을 초과합니다.`);
+      }
+      const dayLen = (sch && Array.isArray(sch.days) && sch.days.length > 0) ? sch.days.length : 7;
+      const maxCapDays = (sch && sch.allowRescheduleWithinWeek) ? Math.min(7, Math.max(dayLen, 5)) : dayLen;
+      if (!isFiniteInt(bud.weeklyPlannedCap) || bud.weeklyPlannedCap < (bud.dailyPlannedCap || 1) || bud.weeklyPlannedCap > (bud.dailyPlannedCap || 30) * maxCapDays) {
+        errors.push('weeklyPlannedCap이 일일 상한 및 주간 활동 일수 범위를 벗어났습니다.');
+      }
+      if (!isFiniteInt(bud.moneyBudgetKRW) || bud.moneyBudgetKRW < 0 || bud.moneyBudgetKRW > 100000) {
+        errors.push('moneyBudgetKRW는 0~100000 정수여야 합니다.');
+      }
+    }
+
+    // rewardPlan
+    const rp = st.rewardPlan;
+    if (!isPlainObject(rp)) {
+      errors.push('settings.rewardPlan 객체가 필요합니다.');
+    } else {
+      const rpc = hasOnlyAllowedKeys(rp, ['catalogRef', 'durationDays', 'allowAfterEnd', 'familyChoiceEnabled', 'familyChoices']);
+      if (!rpc.ok) errors.push(`허용되지 않은 rewardPlan 필드: ${rpc.extra.join(', ')}`);
+      if (rp.catalogRef !== 'season90-v1') errors.push('catalogRef는 season90-v1이어야 합니다.');
+      if (!isFiniteInt(rp.durationDays) || rp.durationDays < 7 || rp.durationDays > 365) errors.push('durationDays는 7~365 정수여야 합니다.');
+      if (typeof rp.allowAfterEnd !== 'boolean') errors.push('allowAfterEnd는 불리언이어야 합니다.');
+      if (typeof rp.familyChoiceEnabled !== 'boolean') errors.push('familyChoiceEnabled는 불리언이어야 합니다.');
+      if (!Array.isArray(rp.familyChoices) || rp.familyChoices.length < 1 || rp.familyChoices.length > 10) {
+        errors.push('familyChoices는 1~10개 문자열 배열이어야 합니다.');
+      } else {
+        rp.familyChoices.forEach((fc, idx) => {
+          if (typeof fc !== 'string' || fc.trim().length < 1 || fc.trim().length > 40) {
+            errors.push(`familyChoices[${idx}]는 1~40자 문자열이어야 합니다.`);
+          } else if (SENSITIVE_KEY_PATTERN.test(fc) || PII_OR_URL_VALUE_PATTERN.test(fc)) {
+            errors.push(`familyChoices[${idx}]에 허용되지 않은 텍스트(연락처·URL 등)가 포함되어 있습니다.`);
+          }
+        });
+      }
+    }
+
+    // parentReport
+    const pr = st.parentReport;
+    if (!isPlainObject(pr)) {
+      errors.push('settings.parentReport 객체가 필요합니다.');
+    } else {
+      const prc = hasOnlyAllowedKeys(pr, ['cadence', 'reminders', 'approvalDefault']);
+      if (!prc.ok) errors.push(`허용되지 않은 parentReport 필드: ${prc.extra.join(', ')}`);
+      if (pr.cadence !== 'weekly') errors.push('parentReport.cadence는 weekly여야 합니다.');
+      if (!['exceptionsOnly', 'none'].includes(pr.reminders)) errors.push('parentReport.reminders는 exceptionsOnly/none 중 하나여야 합니다.');
+      if (!['inherit', 'parent', 'self'].includes(pr.approvalDefault)) errors.push('parentReport.approvalDefault는 inherit/parent/self 중 하나여야 합니다.');
+    }
+
+    return { ok: errors.length === 0, errors, preset: errors.length === 0 ? raw : null };
+  }
+
+  function mapPresetDaysToDayKeys(daysArr) {
+    const map = { 1: 'mon', 2: 'tue', 3: 'wed', 4: 'thu', 5: 'fri', 6: 'sat', 7: 'sun' };
+    return daysArr.map((d) => map[d]).filter(Boolean).join(',');
+  }
+
+  function normalizeMissionTitle(t) {
+    return String(t || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+
+  function getMissionCoinNum(m) {
+    return Number(m && (m.coin != null ? m.coin : m.coin_value)) || 1;
+  }
+
+  function _resolvePresetScheduleOverride(preset, opts) {
+    const isLight = Boolean(preset && (preset.loadTier === 'light' || String(preset.presetId || '').endsWith('-light')));
+    const wants5Day = Boolean(
+      isLight && opts && (
+        opts.scheduleDaysOverride === '5day' ||
+        opts.scheduleDaysOverride === '5d' ||
+        (Array.isArray(opts.scheduleDaysOverride) && opts.scheduleDaysOverride.length >= 5)
+      )
+    );
+    const baseDays = Array.isArray(preset.settings.schedule.days) ? preset.settings.schedule.days.slice() : [1, 2, 3, 4, 5];
+    const effectiveDays = wants5Day ? [1, 2, 3, 4, 5] : baseDays;
+    const dailyPlannedCap = Number(preset.settings.budget.dailyPlannedCap) || 5;
+    const weeklyPlannedCap = wants5Day
+      ? Math.max(Number(preset.settings.budget.weeklyPlannedCap) || 0, dailyPlannedCap * effectiveDays.length)
+      : Number(preset.settings.budget.weeklyPlannedCap);
+    const effectiveRecognizedDaysGoal = wants5Day
+      ? Math.min(effectiveDays.length, Math.max(4, Number(preset.settings.schedule.recognizedDaysGoal || 2)))
+      : Math.min(effectiveDays.length, Number(preset.settings.schedule.recognizedDaysGoal || 2));
+    return { wants5Day, effectiveDays, dailyPlannedCap, weeklyPlannedCap, effectiveRecognizedDaysGoal };
+  }
+
+  function previewSeason90Preset(homeId, kidId, rawPreset, opts) {
+    if (isStorageWriteLocked()) return { ok: false, errors: ['저장소가 잠겨 있어 프리셋을 미리볼 수 없습니다.'] };
+    if (isChildPairedDevice(homeId)) return { ok: false, errors: ['자녀 전용 기기에서는 보호자 프리셋을 적용할 수 없습니다.'] };
+    const kid = getKid(kidId);
+    if (!kid || kid.home_id !== homeId) return { ok: false, errors: ['대상 자녀를 찾을 수 없습니다.'] };
+
+    const check = validateSeason90Preset(rawPreset);
+    if (!check.ok) return { ok: false, errors: check.errors };
+    const preset = check.preset;
+    const schedOv = _resolvePresetScheduleOverride(preset, opts);
+
+    const existingMissions = state.mission.filter((m) => m.home_id === homeId && m.kid_id === kidId);
+    const items = preset.settings.missions.map((pm) => {
+      const byTemplate = existingMissions.find((em) => !em.deleted && em.active && em.template_key === pm.templateKey);
+      if (byTemplate) {
+        return {
+          templateKey: pm.templateKey,
+          incoming: pm,
+          action: 'update_same_template',
+          existingId: byTemplate.id,
+          existingTitle: byTemplate.title,
+          existingCoins: getMissionCoinNum(byTemplate),
+          requiresChoice: false
+        };
+      }
+      const inactiveByTemplate = existingMissions.find((em) => !em.deleted && !em.active && em.template_key === pm.templateKey);
+      if (inactiveByTemplate) {
+        return {
+          templateKey: pm.templateKey,
+          incoming: pm,
+          action: 'reactivate_same_template',
+          existingId: inactiveByTemplate.id,
+          existingTitle: inactiveByTemplate.title,
+          existingCoins: getMissionCoinNum(inactiveByTemplate),
+          requiresChoice: false
+        };
+      }
+      const normTitle = normalizeMissionTitle(pm.title);
+      const sameTitleMatches = existingMissions.filter((em) => normalizeMissionTitle(em.title) === normTitle);
+      if (sameTitleMatches.length > 0) {
+        const activeSameCoin = sameTitleMatches.find((em) => !em.deleted && em.active && getMissionCoinNum(em) === pm.coins);
+        const hasInactiveOrDiffCoin = sameTitleMatches.some((em) => em.deleted || !em.active || getMissionCoinNum(em) !== pm.coins);
+        return {
+          templateKey: pm.templateKey,
+          incoming: pm,
+          action: 'conflict_same_title',
+          canLinkExisting: !!activeSameCoin,
+          candidateExistingId: activeSameCoin ? activeSameCoin.id : null,
+          hasInactiveOrDiffCoin,
+          requiresChoice: true,
+          defaultChoice: 'create_new'
+        };
+      }
+      return {
+        templateKey: pm.templateKey,
+        incoming: pm,
+        action: 'create_new',
+        requiresChoice: false
+      };
+    });
+
+    const preservedExistingCount = existingMissions.filter((em) => !em.deleted && em.active && !items.some((it) => it.existingId === em.id)).length;
+    const dayNames = ['일', '월', '화', '수', '목', '금', '토'];
+    const scheduledDayLabels = schedOv.effectiveDays.map((d) => dayNames[d] || '').filter(Boolean).join('·') + ` (주 ${schedOv.effectiveDays.length}일)`;
+    const isLight = Boolean(preset.loadTier === 'light' || String(preset.presetId || '').includes('light'));
+    const coinSpeedSummary = isLight
+      ? `일 최대 ${schedOv.dailyPlannedCap}C · 주 최대 ${schedOv.weeklyPlannedCap}C (${schedOv.wants5Day ? '주 5일 선택 적용' : '주 3일 기본 · 주 5일 선택 시 최대 25C'})`
+      : `일 최대 ${schedOv.dailyPlannedCap}C · 주 최대 ${schedOv.weeklyPlannedCap}C`;
+    const sampleWeeklySave = Math.max(5, Math.round(schedOv.weeklyPlannedCap * 0.6));
+    const sampleGoalWeeks = Math.max(1, Math.ceil(72 / sampleWeeklySave));
+    const isSyncedHome = canSync(homeId);
+    const sampleGoalEta = {
+      targetCoins: 72,
+      weeklySaveAssumption: sampleWeeklySave,
+      estWeeks: sampleGoalWeeks,
+      label: isSyncedHome
+        ? `72C 대표 찜 기준 코인 적립 약 ${sampleGoalWeeks}주 (단, 동기화 가정은 유료 상점 구매 보류 중 · 무료 13주 성장판 정상 이용)`
+        : `72C 대표 찜 기준 약 ${sampleGoalWeeks}주 (주간 획득의 60% 저축 가정)`
+    };
+    const missedDayPolicy = `주 ${schedOv.effectiveDays.length}일 중 ${schedOv.effectiveRecognizedDaysGoal}일 인정 · 놓친 날 벌점 없음(다른 날 자율 보충 가능, 코인 상한·활동일 집계와 분리, 부모 개입 최소)`;
+    return {
+      ok: true,
+      homeId,
+      kidId,
+      kidName: kid.name,
+      presetId: preset.presetId,
+      displayName: preset.displayName,
+      budget: Object.assign({}, preset.settings.budget, { weeklyPlannedCap: schedOv.weeklyPlannedCap }),
+      schedule: Object.assign({}, preset.settings.schedule, { days: schedOv.effectiveDays, recognizedDaysGoal: schedOv.effectiveRecognizedDaysGoal }),
+      scheduledDayLabels,
+      coinSpeedSummary,
+      missedDayPolicy,
+      sampleGoalEta,
+      isSyncedHome,
+      syncPaidShopNotice: isSyncedHome ? '동기화 연결 가정은 다기기 충돌 방지를 위해 코인 유료 상점 구매가 현재 보류 중이며, 무료 13주 성장판과 무료 꾸미기 선택 보상은 정상 이용할 수 있어요.' : '',
+      rewardPlan: preset.settings.rewardPlan,
+      parentReport: preset.settings.parentReport,
+      items,
+      preservedExistingCount
+    };
+  }
+
+  function applySeason90Preset(homeId, kidId, rawPreset, userChoices, opts) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked', error: '저장소 잠금 상태에서는 프리셋을 적용할 수 없습니다.' };
+    if (isChildPairedDevice(homeId)) return { ok: false, reason: 'child_device_blocked', error: '자녀 전용 기기에서는 보호자 프리셋을 적용할 수 없습니다.' };
+    const preview = previewSeason90Preset(homeId, kidId, rawPreset, opts);
+    if (!preview.ok) return { ok: false, reason: 'validation_failed', errors: preview.errors, error: preview.errors.join(' ') };
+
+    const preset = validateSeason90Preset(rawPreset).preset;
+    const kid = getKid(kidId);
+    const choices = (userChoices && typeof userChoices === 'object') ? userChoices : {};
+    const applyMode = (opts && opts.applyMode === 'switch_recommended') ? 'switch_recommended' : 'keep_existing';
+
+    // Full atomic snapshot BEFORE any mutation
+    const snapMissions = JSON.parse(JSON.stringify(state.mission));
+    const snapDayCards = JSON.parse(JSON.stringify(state.day_card));
+    const snapWeeks = JSON.parse(JSON.stringify(state.week));
+    const snapKids = JSON.parse(JSON.stringify(state.kid));
+    const snapQueue = JSON.parse(JSON.stringify(queue));
+    const snapLocalPref = JSON.parse(JSON.stringify(localPref));
+
+    function rollbackAll(errMsg) {
+      state.mission = snapMissions;
+      state.day_card = snapDayCards;
+      state.week = snapWeeks;
+      state.kid = snapKids;
+      queue = snapQueue;
+      localPref = snapLocalPref;
+      return {
+        ok: false, rolledBack: true, reason: 'save_failed',
+        error: errMsg || '저장에 실패해 변경 사항을 모두 원래대로 되돌렸어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.'
+      };
+    }
+
+    try {
+      const nowIso = new Date().toISOString();
+      const schedOv = _resolvePresetScheduleOverride(preset, opts);
+      const effectiveDays = schedOv.effectiveDays;
+      const daysStr = mapPresetDaysToDayKeys(effectiveDays);
+      const changed = [];
+      const activePresetMissionIds = new Set();
+      let sortCursor = state.mission.filter((m) => m.home_id === homeId && m.kid_id === kidId).length + 1;
+      let reactivatedCount = 0;
+
+      preview.items.forEach((it) => {
+        const pm = it.incoming;
+        if ((it.action === 'update_same_template' || it.action === 'reactivate_same_template') && it.existingId) {
+          if (it.action === 'reactivate_same_template') reactivatedCount += 1;
+          const target = state.mission.find((m) => m.id === it.existingId);
+          if (target) {
+            target.title = pm.title.trim();
+            target.minutes = pm.minutes;
+            target.coin = pm.coins; // P0-2: Canonical mission.coin schema
+            target.days = daysStr;
+            target.active = true;
+            target.required = pm.required;
+            target.completion_policy = pm.completionPolicy;
+            target.updated_at = nowIso;
+            activePresetMissionIds.add(target.id);
+            changed.push({ table: 'mission', row: target });
+          }
+          return;
+        }
+        if (it.action === 'conflict_same_title') {
+          const choice = choices[pm.templateKey] || 'create_new';
+          if (choice === 'link_existing' && it.canLinkExisting && it.candidateExistingId) {
+            const target = state.mission.find((m) => m.id === it.candidateExistingId && m.active && !m.deleted && getMissionCoinNum(m) === pm.coins);
+            if (target) {
+              target.template_key = pm.templateKey;
+              target.minutes = pm.minutes;
+              target.coin = pm.coins;
+              target.days = daysStr;
+              target.required = pm.required;
+              target.completion_policy = pm.completionPolicy;
+              target.updated_at = nowIso;
+              activePresetMissionIds.add(target.id);
+              changed.push({ table: 'mission', row: target });
+              return;
+            }
+          }
+        }
+        const newRow = {
+          id: uid('m'),
+          home_id: homeId,
+          kid_id: kidId,
+          title: pm.title.trim(),
+          detail: '',
+          minutes: pm.minutes,
+          coin: pm.coins, // P0-2: Canonical mission.coin schema
+          days: daysStr,
+          active: true,
+          deleted: false,
+          sort: sortCursor++,
+          template_key: pm.templateKey,
+          required: pm.required,
+          completion_policy: pm.completionPolicy,
+          updated_at: nowIso
+        };
+        state.mission.push(newRow);
+        activePresetMissionIds.add(newRow.id);
+        changed.push({ table: 'mission', row: newRow });
+      });
+
+      // P1-2: Soft-deactivate old active missions when user picks 'switch_recommended' (100% preserves history/coins)
+      let softDeactivatedCount = 0;
+      if (applyMode === 'switch_recommended') {
+        state.mission.forEach((em) => {
+          if (em.home_id === homeId && em.kid_id === kidId && !em.deleted && em.active && !activePresetMissionIds.has(em.id)) {
+            em.active = false;
+            em.updated_at = nowIso;
+            softDeactivatedCount++;
+            changed.push({ table: 'mission', row: em });
+          }
+        });
+      }
+
+      const s90 = getKidSeason90State(kidId);
+      s90.optedIn = true;
+      if (!s90.startDate) {
+        s90.startDate = (opts && opts.startDate && isValidLocalDateStr(opts.startDate))
+          ? opts.startDate
+          : formatDateLocal(new Date());
+      }
+      const todayForFreeze = formatDateLocal(new Date());
+      const todayExistingCount = state.day_card.filter(
+        (dc) => dc.home_id === homeId && dc.kid_id === kidId && dc.date === todayForFreeze && !dc.deleted
+      ).length;
+      const nextDayDt = parseDateLocal(todayForFreeze);
+      nextDayDt.setDate(nextDayDt.getDate() + 1);
+      const tomorrowDateStr = formatDateLocal(nextDayDt);
+      s90.activePreset = {
+        presetId: preset.presetId,
+        displayName: preset.displayName,
+        days: effectiveDays.slice(),
+        dailyPlannedCap: schedOv.dailyPlannedCap,
+        weeklyPlannedCap: schedOv.weeklyPlannedCap,
+        recognizedDaysGoal: schedOv.effectiveRecognizedDaysGoal,
+        requiredMissionsPerDay: preset.settings.schedule.requiredMissionsPerDay,
+        allowRescheduleWithinWeek: preset.settings.schedule.allowRescheduleWithinWeek,
+        durationDays: preset.settings.rewardPlan.durationDays,
+        allowAfterEnd: preset.settings.rewardPlan.allowAfterEnd,
+        familyChoiceEnabled: preset.settings.rewardPlan.familyChoiceEnabled,
+        familyChoices: preset.settings.rewardPlan.familyChoices.slice(),
+        approvalDefault: preset.settings.parentReport.approvalDefault,
+        reminders: preset.settings.parentReport.reminders,
+        scheduleEffectiveDate: todayExistingCount > 0 ? tomorrowDateStr : todayForFreeze,
+        appliedAt: nowIso,
+        updatedAt: nowIso,
+        updatedAtMs: Date.now()
+      };
+      writeKidSeason90StateInMemory(kidId, s90);
+      changed.push({ table: 'kid', row: kid });
+
+      let saved = false;
+      _internalAutomatedMissionSave = true;
+      try { saved = save(changed, homeId); } finally { _internalAutomatedMissionSave = false; }
+      if (!saved) return rollbackAll();
+      const todayKey = formatDateLocal(new Date());
+      const preservedTodayCardCount = state.day_card.filter(
+        (dc) => dc.home_id === homeId && dc.kid_id === kidId && dc.date === todayKey && !dc.deleted
+      ).length;
+      return {
+        ok: true,
+        rolledBack: false,
+        applyMode,
+        presetId: preset.presetId,
+        displayName: preset.displayName,
+        appliedMissions: preview.items.length,
+        preservedExistingCount: applyMode === 'switch_recommended' ? 0 : preview.preservedExistingCount,
+        preservedTodayCardCount,
+        scheduleEffectiveFrom: preservedTodayCardCount > 0 ? 'next_scheduled_day' : 'today',
+        softDeactivatedCount, reactivatedCount
+      };
+    } catch (err) {
+      return rollbackAll(`프리셋 적용 중 오류가 발생해 원래 상태로 되돌렸어요. (${err && err.message ? err.message : '알 수 없는 오류'})`);
+    }
+  }
+
+  function getWeeklyParentReport(homeId, kidId) {
+    const kid = getKid(kidId);
+    if (!kid || kid.home_id !== homeId) return null;
+    const todayDt = new Date();
+    const todayStr = formatDateLocal(todayDt);
+    applyPendingWeeklyAdjustmentsIfDue(kidId, todayStr);
+    const wk = ensureCurrentWeek(homeId);
+    const activeDays = getActiveDaysInWeek(kidId, wk.week_id);
+    const s90 = getKidSeason90State(kidId);
+    const scheduledDaysArr = (s90.activePreset && Array.isArray(s90.activePreset.days) && s90.activePreset.days.length)
+      ? s90.activePreset.days : [1, 2, 3, 4, 5];
+    const goalDays = (s90.activePreset && s90.activePreset.recognizedDaysGoal) || Math.min(4, scheduledDaysArr.length);
+    const pendingCount = state.day_card.filter((c) => c.kid_id === kidId && c.status === 'pending_review').length;
+    const weekCoins = getEarnedCoinsForWeek(kidId, wk.week_id);
+
+    // Compute actual requiredGoalDays achieved in this week + remaining scheduled days (provisional status)
+    const monStr = getWeekStartStr(todayDt);
+    const monDt = parseDateLocal(monStr);
+    let requiredGoalDays = 0;
+    let remainingScheduledDays = 0;
+    const reqMap = s90.requiredGoalByDate || {};
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(monDt.getTime() + i * 86400000);
+      const ds = formatDateLocal(d);
+      if (reqMap[ds]) requiredGoalDays++;
+      const dow = d.getDay();
+      if (scheduledDaysArr.includes(dow) && ds > todayStr) {
+        remainingScheduledDays++;
+      }
+    }
+    const todayIsScheduledAndIncomplete = scheduledDaysArr.includes(todayDt.getDay()) && !reqMap[todayStr];
+    const isProvisional = remainingScheduledDays > 0 || todayIsScheduledAndIncomplete;
+    const activeReqMissionCount = state.mission.filter((m) => m.home_id === homeId && m.kid_id === kidId && m.active && !m.deleted && m.required).length;
+    const requiredTargetPerDay = (s90.activePreset && Number(s90.activePreset.requiredMissionsPerDay)) || activeReqMissionCount || 1;
+    const recommendation = activeDays < Math.max(1, goalDays - 1)
+      ? '가볍게'
+      : (activeDays >= goalDays ? '목표 한 단계 올리기' : '그대로');
+    const recommendationLabel = isProvisional ? `${recommendation} (잠정)` : recommendation;
+    return {
+      kidId,
+      kidName: kid.name,
+      weekId: wk.week_id,
+      activeDays,
+      requiredGoalDays,
+      requiredTargetPerDay,
+      goalDays,
+      scheduledDaysCount: scheduledDaysArr.length,
+      remainingScheduledDays,
+      isProvisional,
+      weekCoins,
+      pendingCount,
+      hasException: pendingCount > 0 || (!isProvisional && activeDays === 0),
+      recommendation,
+      recommendationLabel,
+      pendingAdjustment: s90.pendingWeeklyAdjustment || null,
+      lastAdjustment: (s90.activePreset && s90.activePreset.lastWeeklyAdjustment) || null,
+      options: ['그대로', '가볍게', '목표 한 단계 올리기']
+    };
+  }
+
+  function getNextMondayStr(refDate) {
+    const dt = refDate ? new Date(refDate.getTime()) : new Date();
+    const curMonStr = getWeekStartStr(dt);
+    const curMon = parseDateLocal(curMonStr);
+    curMon.setDate(curMon.getDate() + 7);
+    return formatDateLocal(curMon);
+  }
+
+  function applyPendingWeeklyAdjustmentsIfDue(kidId, todayStr) {
+    if (isStorageWriteLocked()) return false;
+    const kid = getKid(kidId);
+    if (!kid) return false;
+    const s90 = getKidSeason90State(kidId);
+    const pend = s90.pendingWeeklyAdjustment;
+    if (!pend || !pend.effectiveWeekStart || todayStr < pend.effectiveWeekStart) return false;
+    const pendId = getWeeklyAdjustmentId(pend);
+    if (pendId && Array.isArray(s90.appliedWeeklyAdjustmentIds) && s90.appliedWeeklyAdjustmentIds.includes(pendId)) {
+      s90.pendingWeeklyAdjustment = null;
+      writeKidSeason90StateInMemory(kidId, s90);
+      save([{ table: 'kid', row: kid }], kid.home_id);
+      return false;
+    }
+    // P1 (v2.7.9): Re-verify pending rank against already-applied lastWeeklyAdjustment immediately before mutating preset/missions
+    const existingLa = s90.activePreset && s90.activePreset.lastWeeklyAdjustment;
+    if (existingLa && typeof existingLa === 'object' && existingLa.effectiveWeekStart) {
+      const aWeek = String(existingLa.effectiveWeekStart || '');
+      const aTs = Number(existingLa.scheduledAtMs) || Date.parse(existingLa.scheduledAt || '') || 0;
+      const aId = String(existingLa.id || '');
+      const pWeek = String(pend.effectiveWeekStart || '');
+      const pTs = Number(pend.scheduledAtMs) || Date.parse(pend.scheduledAt || '') || 0;
+      const pId = String(pendId || '');
+      const cmp = (aWeek !== pWeek) ? (aWeek > pWeek ? 1 : -1)
+        : (aTs !== pTs) ? (aTs > pTs ? 1 : -1)
+        : (aId !== pId) ? (aId > pId ? 1 : -1) : 0;
+      if (cmp >= 0) {
+        if (!Array.isArray(s90.appliedWeeklyAdjustmentIds)) s90.appliedWeeklyAdjustmentIds = [];
+        if (pId && !s90.appliedWeeklyAdjustmentIds.includes(pId)) s90.appliedWeeklyAdjustmentIds.push(pId);
+        s90.pendingWeeklyAdjustment = null;
+        writeKidSeason90StateInMemory(kidId, s90);
+        save([{ table: 'kid', row: kid }], kid.home_id);
+        return false;
+      }
+    }
+
+    // P1 (v2.7.4): Full atomic snapshot BEFORE mutating mission/kid/queue
+    const snapMissions = JSON.parse(JSON.stringify(state.mission));
+    const snapAvatar = kid.avatar_state;
+    const snapKidUpdatedAt = kid.updated_at;
+    const snapQueue = JSON.parse(JSON.stringify(queue));
+
+    if (!s90.activePreset) {
+      s90.optedIn = true;
+      if (!s90.startDate) s90.startDate = todayStr;
+      s90.activePreset = {
+        presetId: 'custom-weekly',
+        displayName: '우리 집 주간 계획',
+        days: [1, 2, 3, 4, 5],
+        dailyPlannedCap: 9,
+        weeklyPlannedCap: 45,
+        recognizedDaysGoal: pend.toGoal || 4,
+        requiredMissionsPerDay: 1,
+        durationDays: 91,
+        allowAfterEnd: true,
+        familyChoiceEnabled: true,
+        familyChoices: ['같이 보드게임 1판', '주말 공원 산책']
+      };
+    }
+    const nowIso = new Date().toISOString();
+    const changed = [];
+    s90.activePreset.recognizedDaysGoal = pend.toGoal;
+    const pendRankMs = Number(pend.scheduledAtMs) || Date.parse(pend.scheduledAt || '') || 0;
+    if (!s90.weeklyAdjEffects || typeof s90.weeklyAdjEffects !== 'object') s90.weeklyAdjEffects = {};
+    if (pend.choice === '가볍게' && pend.targetMissionId) {
+      const m = state.mission.find((x) => x.id === pend.targetMissionId && x.kid_id === kidId && !x.deleted);
+      if (m && m.active) {
+        m.active = false;
+        m.paused_by_weekly_adj = true;
+        m.paused_by_weekly_adj_id = pendId;
+        m.paused_by_weekly_adj_week = String(pend.effectiveWeekStart || '');
+        m.paused_by_weekly_adj_rank_ms = pendRankMs;
+        m.paused_by_weekly_adj_at = nowIso;
+        m.updated_at = nowIso;
+        changed.push({ table: 'mission', row: m });
+        if (pendId) {
+          s90.weeklyAdjEffects[pendId] = {
+            id: pendId,
+            choice: pend.choice,
+            effectiveWeekStart: String(pend.effectiveWeekStart || ''),
+            scheduledAtMs: pendRankMs,
+            targetMissionId: m.id,
+            action: 'pause',
+            appliedAt: nowIso
+          };
+        }
+      }
+    } else if ((pend.choice === '목표 한 단계 올리기' || pend.choice === '아이 선택 도전') && pend.targetMissionId) {
+      const m = state.mission.find((x) => x.id === pend.targetMissionId && x.kid_id === kidId && !x.deleted);
+      if (m && !m.active) {
+        m.active = true;
+        clearMissionWeeklyAdjMeta(m);
+        m.updated_at = nowIso;
+        changed.push({ table: 'mission', row: m });
+        if (pendId) {
+          s90.weeklyAdjEffects[pendId] = {
+            id: pendId,
+            choice: pend.choice,
+            effectiveWeekStart: String(pend.effectiveWeekStart || ''),
+            scheduledAtMs: pendRankMs,
+            targetMissionId: m.id,
+            action: 'resume',
+            appliedAt: nowIso
+          };
+        }
+      }
+    }
+    // Sync requiredMissionsPerDay with actual active required missions
+    const activeReqCount = state.mission.filter((x) => x.kid_id === kidId && x.active && !x.deleted && x.required).length;
+    if (activeReqCount > 0) {
+      if (pend.choice === '가볍게') {
+        if (!s90.activePreset.originalRequiredMissionsPerDay) {
+          s90.activePreset.originalRequiredMissionsPerDay = Number(s90.activePreset.requiredMissionsPerDay) || activeReqCount;
+        }
+        s90.activePreset.requiredMissionsPerDay = Math.min(Number(s90.activePreset.requiredMissionsPerDay) || activeReqCount, activeReqCount);
+      } else if ((pend.choice === '목표 한 단계 올리기' || pend.choice === '아이 선택 도전') && s90.activePreset.originalRequiredMissionsPerDay) {
+        s90.activePreset.requiredMissionsPerDay = Math.min(Number(s90.activePreset.originalRequiredMissionsPerDay), activeReqCount);
+      }
+    }
+    s90.activePreset.lastWeeklyAdjustment = {
+      id: pendId,
+      choice: pend.choice,
+      fromGoal: pend.fromGoal,
+      toGoal: pend.toGoal,
+      effectiveWeekStart: pend.effectiveWeekStart,
+      targetMissionId: pend.targetMissionId || '',
+      scheduledAt: pend.scheduledAt || '',
+      scheduledAtMs: Number(pend.scheduledAtMs) || Date.parse(pend.scheduledAt || '') || 0,
+      missionActionText: pend.missionActionText || '',
+      appliedAt: nowIso
+    };
+    s90.activePreset.updatedAt = nowIso;
+    s90.activePreset.updatedAtMs = Date.now();
+    if (!Array.isArray(s90.appliedWeeklyAdjustmentIds)) s90.appliedWeeklyAdjustmentIds = [];
+    if (pendId && !s90.appliedWeeklyAdjustmentIds.includes(pendId)) {
+      s90.appliedWeeklyAdjustmentIds.push(pendId);
+    }
+    s90.pendingWeeklyAdjustment = null;
+    writeKidSeason90StateInMemory(kidId, s90);
+    changed.push({ table: 'kid', row: kid });
+    let saved = false;
+    _internalAutomatedMissionSave = true;
+    try { saved = save(changed, kid.home_id); } finally { _internalAutomatedMissionSave = false; }
+    if (!saved) {
+      state.mission = snapMissions;
+      kid.avatar_state = snapAvatar;
+      kid.updated_at = snapKidUpdatedAt;
+      queue = snapQueue;
+      return false;
+    }
+    return true;
+  }
+
+  // P1 (v2.7.12): Identify weekly-adjustment paused missions across devices even when Code.gs strips paused_by_weekly_adj
+  function isMissionPausedByWeeklyAdj(m, s90) {
+    if (!m || m.deleted || m.active) return false;
+    const manualEdits = (s90 && s90.manualMissionEdits && typeof s90.manualMissionEdits === 'object') ? s90.manualMissionEdits : {};
+    const man = manualEdits[m.id];
+    const mTs = Date.parse(m.updated_at || '') || 0;
+    const hasManualDisableAtOrAfter = (refTs) => {
+      if (!man || (man.active !== false && !man.deleted)) return false;
+      const manTs = Date.parse(man.updatedAt || '') || 0;
+      return refTs > 0 ? manTs >= refTs : true;
+    };
+    if (m.paused_by_weekly_adj) {
+      const pAtTs = Date.parse(m.paused_by_weekly_adj_at || '') || 0;
+      return !hasManualDisableAtOrAfter(pAtTs);
+    }
+    const effects = (s90 && s90.weeklyAdjEffects && typeof s90.weeklyAdjEffects === 'object') ? s90.weeklyAdjEffects : {};
+    const mUpd = String(m.updated_at || '');
+    const matchedPause = Object.values(effects).find((eff) => {
+      if (!eff || eff.action !== 'pause' || eff.targetMissionId !== m.id) return false;
+      const effAt = String(eff.appliedAt || '');
+      const effTs = Date.parse(effAt) || 0;
+      if ((effAt && mUpd && effAt === mUpd) || (effTs > 0 && mTs > 0 && mTs <= effTs)) {
+        return !hasManualDisableAtOrAfter(effTs);
+      }
+      return false;
+    });
+    if (matchedPause) return true;
+    const la = s90 && s90.activePreset && s90.activePreset.lastWeeklyAdjustment;
+    if (la && la.choice === '가볍게' && la.targetMissionId === m.id) {
+      const laAt = String(la.appliedAt || '');
+      const laTs = Date.parse(laAt) || 0;
+      if ((laAt && mUpd && laAt === mUpd) || (laTs > 0 && mTs > 0 && mTs <= laTs)) {
+        return !hasManualDisableAtOrAfter(laTs);
+      }
+    }
+    return false;
+  }
+
+  // P1-2: Next-week scheduled 3-button adjustment (never mutates current week; adjusts real mission load when due)
+  function previewWeeklyAdjustment(homeId, kidId, rawChoice) {
+    const kid = getKid(kidId);
+    if (!kid || kid.home_id !== homeId) return { ok: false, error: '자녀 정보를 찾을 수 없어요.' };
+    const choice = rawChoice === '아이 선택 도전' ? '목표 한 단계 올리기' : rawChoice;
+    if (!['그대로', '가볍게', '목표 한 단계 올리기'].includes(choice)) {
+      return { ok: false, error: '유효하지 않은 주간 조정 선택이에요.' };
+    }
+    const s90 = getKidSeason90State(kidId);
+    const curGoal = (s90.activePreset && Number(s90.activePreset.recognizedDaysGoal)) || 4;
+    const maxDays = (s90.activePreset && Array.isArray(s90.activePreset.days) && s90.activePreset.days.length) || 5;
+    const dailyCap = (s90.activePreset && Number(s90.activePreset.dailyPlannedCap)) || 9;
+    const weeklyCap = (s90.activePreset && Number(s90.activePreset.weeklyPlannedCap)) || (dailyCap * maxDays);
+    const effectiveWeekStart = getNextMondayStr(new Date());
+    const activeMissions = state.mission.filter((m) => m.home_id === homeId && m.kid_id === kidId && m.active && !m.deleted);
+    const optionalActive = activeMissions.filter((m) => !m.required).sort((a, b) => (b.sort || 0) - (a.sort || 0));
+    const pausedByAdj = state.mission
+      .filter((m) => m.home_id === homeId && m.kid_id === kidId && isMissionPausedByWeeklyAdj(m, s90))
+      .sort((a, b) => (a.sort || 0) - (b.sort || 0) || String(a.id || '').localeCompare(String(b.id || '')));
+
+    const beforeMissionCount = activeMissions.length;
+    const beforeDailyCoins = Math.min(dailyCap, activeMissions.reduce((s, m) => s + getMissionCoinNum(m), 0));
+    const beforeWeeklyCoins = Math.min(weeklyCap, beforeDailyCoins * maxDays);
+
+    let nextGoal = curGoal;
+    let targetMissionId = '';
+    let missionActionText = '미션 구성 유지';
+    let afterMissionCount = beforeMissionCount;
+    let afterDailyCoins = beforeDailyCoins;
+
+    if (choice === '가볍게') {
+      nextGoal = Math.max(2, curGoal - 1);
+      if (optionalActive.length > 0) {
+        targetMissionId = optionalActive[0].id;
+        missionActionText = `선택 미션 '${optionalActive[0].title}' 1개 일시 쉬기`;
+        afterMissionCount = Math.max(1, beforeMissionCount - 1);
+        afterDailyCoins = Math.min(dailyCap, Math.max(0, activeMissions.reduce((s, m) => s + (m.id === targetMissionId ? 0 : getMissionCoinNum(m)), 0)));
+      } else if (activeMissions.length > 1) {
+        const tm = activeMissions[activeMissions.length - 1];
+        targetMissionId = tm.id;
+        missionActionText = `미션 '${tm.title}' 1개 일시 쉬기`;
+        afterMissionCount = Math.max(1, beforeMissionCount - 1);
+        afterDailyCoins = Math.min(dailyCap, Math.max(0, activeMissions.reduce((s, m) => s + (m.id === targetMissionId ? 0 : getMissionCoinNum(m)), 0)));
+      }
+    } else if (choice === '목표 한 단계 올리기') {
+      nextGoal = Math.min(maxDays, curGoal + 1);
+      if (pausedByAdj.length > 0) {
+        targetMissionId = pausedByAdj[0].id;
+        missionActionText = `쉬던 미션 '${pausedByAdj[0].title}' 다시 켜기`;
+        afterMissionCount = beforeMissionCount + 1;
+        afterDailyCoins = Math.min(dailyCap, activeMissions.reduce((s, m) => s + getMissionCoinNum(m), 0) + getMissionCoinNum(pausedByAdj[0]));
+      }
+    }
+
+    const afterWeeklyCoins = Math.min(weeklyCap, afterDailyCoins * maxDays);
+    const beforeWorkload = { goalDays: curGoal, scheduledDays: maxDays, activeMissions: beforeMissionCount, dailyCoins: beforeDailyCoins, weeklyCoins: beforeWeeklyCoins };
+    const afterWorkload = { goalDays: nextGoal, scheduledDays: maxDays, activeMissions: afterMissionCount, dailyCoins: afterDailyCoins, weeklyCoins: afterWeeklyCoins };
+
+    let summary = '';
+    if (choice === '그대로') {
+      summary = `다음 주(${effectiveWeekStart}~)에도 현재 목표(주 ${curGoal}/${maxDays}일 · 일 ${beforeMissionCount}개 미션 · 일 ${beforeDailyCoins}C / 주 최대 ${beforeWeeklyCoins}C)를 그대로 유지해요. 이번 주 계획과 코인·기록은 변하지 않아요.`;
+    } else if (choice === '가볍게') {
+      const goalPart = nextGoal < curGoal ? `인정 목표를 주 ${curGoal}일 -> 주 ${nextGoal}일로 낮추고` : `인정 목표는 최소 기준(주 ${curGoal}일)을 유지하고`;
+      summary = `이번 주는 그대로 유지하고, 다음 주(${effectiveWeekStart}~)부터 ${goalPart} [${missionActionText}]를 적용해요. (미션 ${beforeMissionCount}개 -> ${afterMissionCount}개 · 일 ${beforeDailyCoins}C -> ${afterDailyCoins}C · 주 최대 ${beforeWeeklyCoins}C -> ${afterWeeklyCoins}C)`;
+    } else {
+      if (nextGoal > curGoal) {
+        summary = `이번 주는 그대로 유지하고, 다음 주(${effectiveWeekStart}~)부터 인정 목표를 주 ${curGoal}일 -> 주 ${nextGoal}일로 올려요 (${missionActionText} · 미션 ${beforeMissionCount}개 -> ${afterMissionCount}개 · 일 ${beforeDailyCoins}C -> ${afterDailyCoins}C · 주 최대 ${beforeWeeklyCoins}C -> ${afterWeeklyCoins}C).`;
+      } else if (targetMissionId) {
+        summary = `이번 주는 그대로 유지하고, 다음 주(${effectiveWeekStart}~)부터 인정 목표는 예정일 최대치(주 ${curGoal}/${maxDays}일)를 유지하면서 [${missionActionText}]를 적용해요. (미션 ${beforeMissionCount}개 -> ${afterMissionCount}개 · 일 ${beforeDailyCoins}C -> ${afterDailyCoins}C · 주 최대 ${beforeWeeklyCoins}C -> ${afterWeeklyCoins}C)`;
+      } else {
+        summary = `이미 예정 요일 최대치(주 ${curGoal}/${maxDays}일)와 전체 미션(${beforeMissionCount}개)이 활성 상태여서 다음 주(${effectiveWeekStart}~)도 현재 목표와 보상 속도(일 ${beforeDailyCoins}C / 주 최대 ${beforeWeeklyCoins}C)를 그대로 유지해요.`;
+      }
+    }
+    return {
+      ok: true, kidId, kidName: kid.name, choice, curGoal, nextGoal, effectiveWeekStart,
+      targetMissionId, missionActionText, beforeWorkload, afterWorkload, summary
+    };
+  }
+
+  function applyWeeklyAdjustment(homeId, kidId, choice) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked', error: '저장소 잠금 상태에서는 적용할 수 없어요.' };
+    if (isChildPairedDevice(homeId)) return { ok: false, reason: 'child_device_blocked', error: '자녀 기기에서는 변경할 수 없어요.' };
+    const pv = previewWeeklyAdjustment(homeId, kidId, choice);
+    if (!pv.ok) return pv;
+    const kid = getKid(kidId);
+    const snapAvatar = kid.avatar_state;
+    const snapKidUpdatedAt = kid.updated_at;
+    const snapQueueLen = queue.length;
+    const s90 = getKidSeason90State(kidId);
+    // v2.7.7 P1: Tombstone any superseded pending adjustment ID so older devices cannot resurrect it
+    if (s90.pendingWeeklyAdjustment && typeof s90.pendingWeeklyAdjustment === 'object') {
+      const prevId = getWeeklyAdjustmentId(s90.pendingWeeklyAdjustment);
+      if (prevId) {
+        if (!Array.isArray(s90.appliedWeeklyAdjustmentIds)) s90.appliedWeeklyAdjustmentIds = [];
+        if (!s90.appliedWeeklyAdjustmentIds.includes(prevId)) {
+          s90.appliedWeeklyAdjustmentIds.push(prevId);
+        }
+      }
+    }
+    // Schedule for next week WITHOUT mutating current week's active missions or goal
+    s90.pendingWeeklyAdjustment = {
+      id: uid('wadj'),
+      choice: pv.choice,
+      fromGoal: pv.curGoal,
+      toGoal: pv.nextGoal,
+      effectiveWeekStart: pv.effectiveWeekStart,
+      targetMissionId: pv.targetMissionId,
+      missionActionText: pv.missionActionText,
+      scheduledAt: new Date().toISOString(),
+      scheduledAtMs: Date.now()
+    };
+    writeKidSeason90StateInMemory(kidId, s90);
+    const saved = save([{ table: 'kid', row: kid }], homeId);
+    if (!saved) {
+      kid.avatar_state = snapAvatar;
+      kid.updated_at = snapKidUpdatedAt;
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true, error: '저장에 실패해 원래대로 되돌렸어요.' };
+    }
+    return Object.assign({ ok: true, scheduled: true }, pv);
+  }
+
   global.MissionStore = {
     THEME_PRESETS, STAGE_PRESETS,
     load, loadDemoHomes, save, sync, getState,
@@ -1972,17 +5438,27 @@
     formatDateLocal, formatDateTimeShort, getWeekStartStr, getWeekRangeLabel,
     isSaturday, isSunday, ensureCurrentWeek, ensureTodayCards, getTodayCards: ensureTodayCards,
     getCoinBalance, getTodayCoins, getWeekMissionCount, getWeekCoins, getHomeWeekTotal,
-    getActiveDaysInWeek, getKidLevel, getTodayMinimumDone, getWeeklyRewardRequestCount,
+    getActiveDaysInWeek, getKidLevel, getTodayMinimumDone, getWeeklyRewardRequestCount, getPendingRewardCoinCost,
     appendParentCoin, updateCard, completeCard, completeMinimum,
     setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
     parseAvatarState, saveKidAvatarState, getKidStreak, getKidWeekStamps, hasDemoHomes, hasRealHomes, removeDemoHomes,
     requestReward, approveReward, holdReward, resetRewardForNextWeek,
     submitCardForReview, approveCardReview, rejectCardReview, deleteMission, updateReward, deleteReward, setKidPraise,
     exportBackupJson, importBackupJson, healNegativeCoinBalances,
-    getStorageHealth, retryLoadLocal, retrySaveLocal, exportRawCorruptedBackup, clearCorruptedLock,
+    getStorageHealth, retryLoadLocal, retrySaveLocal, inspectCorruptedRecovery, exportRawCorruptedBackup, clearCorruptedLock,
     hasParentPin, isChildPairedDevice, getHiddenKidIds, restoreHiddenKids, canSetupParentPin, setParentPin, verifyParentPin,
     setRecoveryCode, hasRecoveryMethod, verifyRecoveryCode,
     needsLegacyPinMigration, migrateLegacyLocalHomePin,
-    getPinLockRemainingSec, recordPinFailure, resetPinFailures, uid
+    getPinLockRemainingSec, recordPinFailure, resetPinFailures, uid,
+    SEASON90_PRESET_MANIFEST, setSeason90Catalog, getSeason90Catalog, loadSeason90Catalog,
+    buildSeason90EventId, isValidLocalDateStr, getKidSeason90State, optInSeason90, getPendingCoins,
+    computeAllowedSeason90Earn, getSeason90ElapsedWeek, getFavoriteGoalPaceEta,
+    grantSeason90Reward, getStarterFreeStatus, claimStarterFreeReward,
+    equipSeason90Item, unequipSeason90Slot, setFavoriteSeason90Goal,
+    purchaseSeason90Item, spendLegacyAvatarCoin, previewCardReviewGrant, isMinimumDoneToday, getSeason90DayStatus, getFreeMilestoneChoiceStatus, claimFreeMilestoneChoice, retryPendingTxRecovery,
+    validateSeason90Preset, previewSeason90Preset, applySeason90Preset,
+    getWeeklyParentReport, previewWeeklyAdjustment, applyWeeklyAdjustment,
+    applyPendingWeeklyAdjustmentsIfDue, mergeSeason90AvatarStates, reconcileWeeklyAdjustmentMissions,
+    hasPendingTxJournal
   };
 })(window);

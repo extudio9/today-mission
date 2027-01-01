@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="연필 장식"><title>연필 장식</title><defs></defs><g transform="rotate(-35 64 64)">
+        <rect x="24" y="54" width="68" height="20" rx="3" fill="#facc15" stroke="#a16207" stroke-width="3"/>
+        <rect x="24" y="54" width="14" height="20" rx="3" fill="#f472b6" stroke="#be185d" stroke-width="2.5"/>
+        <rect x="36" y="54" width="8" height="20" fill="#cbd5e1"/>
+        <polygon points="92,54 114,64 92,74" fill="#fde68a" stroke="#a16207" stroke-width="2.5"/>
+        <polygon points="106,60 114,64 106,68" fill="#1e293b"/>
+        </g></svg>

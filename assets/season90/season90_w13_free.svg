@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="90일 기념 트로피"><title>90일 기념 트로피</title><defs><linearGradient id="g_tr" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#b45309"/></linearGradient></defs><path d="M36 22 L92 22 L86 60 C84 74 74 82 64 82 C54 82 44 74 42 60 Z" fill="url(#g_tr)" stroke="#78350f" stroke-width="3"/>
+        <path d="M38 30 C20 30 20 56 40 56" fill="none" stroke="#f59e0b" stroke-width="5"/>
+        <path d="M90 30 C108 30 108 56 88 56" fill="none" stroke="#f59e0b" stroke-width="5"/>
+        <rect x="58" y="82" width="12" height="16" fill="#d97706"/>
+        <rect x="40" y="98" width="48" height="14" rx="4" fill="#78350f"/>
+        <polygon points="64,34 68,45 80,45 70,52 74,63 64,56 54,63 58,52 48,45 60,45" fill="#ffffff"/></svg>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="앨범 표지 장식"><title>앨범 표지 장식</title><defs></defs><rect x="24" y="16" width="80" height="96" rx="8" fill="#7c3aed" stroke="#4c1d95" stroke-width="4"/>
+        <rect x="24" y="16" width="14" height="96" rx="4" fill="#5b21b6"/>
+        <rect x="46" y="32" width="46" height="36" rx="4" fill="#fef08a"/>
+        <polygon points="69,39 72,47 81,47 74,52 76,60 69,55 62,60 64,52 57,47 66,47" fill="#d97706"/>
+        <line x1="48" y1="84" x2="90" y2="84" stroke="#ddd6fe" stroke-width="4" stroke-linecap="round"/></svg>

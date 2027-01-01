@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="음표 소품"><title>음표 소품</title><defs></defs><path d="M46 84 L46 32 L92 22 L92 74" fill="none" stroke="#7c3aed" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+        <line x1="46" y1="44" x2="92" y2="34" stroke="#a78bfa" stroke-width="5"/>
+        <ellipse cx="38" cy="86" rx="13" ry="10" fill="#7c3aed"/>
+        <ellipse cx="84" cy="76" rx="13" ry="10" fill="#ec4899"/></svg>

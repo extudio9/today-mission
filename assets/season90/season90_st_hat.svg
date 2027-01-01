@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="별빛 첫 모자"><title>별빛 첫 모자</title><defs><linearGradient id="g_st_hat" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#312e81"/></linearGradient></defs><ellipse cx="64" cy="96" rx="48" ry="12" fill="#4338ca"/>
+        <path d="M22 92 Q64 80 106 92 Q104 99 64 102 Q24 99 22 92 Z" fill="#818cf8"/>
+        <path d="M32 90 C34 46 52 24 66 20 C76 38 92 56 96 90 Z" fill="url(#g_st_hat)"/>
+        <path d="M34 80 Q64 74 94 80 L95 88 Q64 82 33 88 Z" fill="#fbbf24"/>
+        <polygon points="64,34 67,43 76,43 69,48 72,57 64,52 56,57 59,48 52,43 61,43" fill="#fef08a"/>
+        <circle cx="48" cy="64" r="3" fill="#e0e7ff"/><circle cx="80" cy="60" r="2.5" fill="#fef08a"/></svg>

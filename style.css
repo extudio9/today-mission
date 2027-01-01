@@ -1674,11 +1674,15 @@ details.sibling-fold[open] summary::after {
 /* ---- 주간 도장판 & 연속 달성 스트릭 ---- */
 .week-stamp-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 8px 10px;
+  padding: 10px 12px;
   margin-bottom: 14px;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   background: var(--card, #ffffff);
   border: 1px solid var(--line, #e5e7eb);
   border-radius: 18px;
@@ -1697,20 +1701,38 @@ details.sibling-fold[open] summary::after {
 }
 .week-stamp-row {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 4px;
-  flex: 1;
-  max-width: 310px;
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 100%;
 }
 .week-stamp {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  padding: 4px 2px;
+  min-width: 0;
+  padding: 4px 1px;
   border-radius: 10px;
   background: var(--bg, #f8fafc);
   border: 1px solid transparent;
+}
+@media (max-width: 440px) {
+  .week-stamp-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px;
+  }
+  .streak-pill {
+    align-self: flex-start;
+  }
+  .week-stamp-row {
+    width: 100%;
+    flex: 0 0 auto;
+    gap: 3px;
+  }
 }
 .week-stamp.today {
   border-color: var(--accent, #4f46e5);
@@ -1777,4 +1799,29 @@ details.sibling-fold[open] summary::after {
   details.sibling-fold {
     padding: 12px;
   }
+}
+
+/* ---- Season 90 Self-Directed Reward UI (v2.7.0, 320px~412px safe) ---- */
+.s90-card { background:#FFFFFF; border:1px solid #E2E8F0; border-radius:20px; padding:16px; margin-top:14px; min-width:0; max-width:100%; }
+.s90-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+.s90-title { font-weight:900; font-size:1rem; color:#0F172A; margin:0; }
+.s90-tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+.s90-tab { padding:6px 11px; border-radius:999px; border:1px solid #CBD5E1; background:#F8FAFC; color:#334155; font-size:0.8rem; font-weight:700; cursor:pointer; }
+.s90-tab.active { background:#0F172A; color:#FFFFFF; border-color:#0F172A; }
+.s90-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:10px; min-width:0; }
+.s90-item { border:1px solid #E2E8F0; border-radius:16px; padding:10px; background:#F8FAFC; display:flex; flex-direction:column; gap:6px; align-items:center; text-align:center; min-width:0; }
+.s90-item.owned { background:#F0FDF4; border-color:#BBF7D0; }
+.s90-item.equipped { background:#EEF2FF; border-color:#818CF8; box-shadow:0 0 0 2px rgba(99,102,241,0.18); }
+.s90-item img { width:56px; height:56px; object-fit:contain; border-radius:12px; background:#FFFFFF; padding:4px; }
+.s90-item-name { font-weight:800; font-size:0.84rem; color:#0F172A; overflow-wrap:anywhere; }
+.s90-item-meta { font-size:0.74rem; color:#64748B; }
+.s90-item-actions { display:flex; gap:5px; flex-wrap:wrap; justify-content:center; width:100%; }
+.s90-starter-box { background:#FFFBEB; border:1.5px solid #FCD34D; border-radius:16px; padding:12px; margin-bottom:12px; }
+.s90-starter-choices { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; margin-top:8px; }
+.s90-notice { background:#FEF3C7; border:1px solid #FDE68A; color:#92400E; border-radius:12px; padding:10px 12px; font-size:0.8rem; line-height:1.45; margin-bottom:10px; overflow-wrap:anywhere; }
+.s90-preset-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border-radius:12px; background:#F8FAFC; border:1px solid #E2E8F0; margin-bottom:6px; min-width:0; }
+@media (max-width: 380px) {
+  .s90-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; }
+  .s90-starter-choices { grid-template-columns:1fr; }
+  .s90-card { padding:12px; }
 }

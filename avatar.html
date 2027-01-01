@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <title>오늘의 미션 · 2D 아바타 & 비밀기지 스튜디오</title>
 <style>
   :root {
@@ -79,6 +79,17 @@
     color: #fde68a;
   }
   .pill-icon { width: 32px; height: 32px; padding: 0; justify-content: center; }
+  .brand-text { min-width: 0; overflow: hidden; }
+  @media (max-width: 380px) {
+    .topbar { flex-wrap: wrap; gap: 6px; }
+    .brand { flex: 1 1 auto; min-width: 0; }
+    .brand-badge { width: 28px; height: 28px; font-size: 14px; border-radius: 9px; }
+    .brand-text h1 { font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
+    .brand-text p { font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; }
+    .top-actions { gap: 4px; margin-left: auto; }
+    .pill { padding: 4px 8px; font-size: 11px; }
+    .pill-icon { width: 28px; height: 28px; }
+  }
 
   /* Stage Card */
   .stage-card {
@@ -88,6 +99,12 @@
     padding: 10px;
     box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
     display: flex; flex-direction: column; gap: 9px;
+  }
+  .stage-viewport {
+    position: relative;
+    width: 100%;
+    border-radius: 16px;
+    overflow: hidden;
   }
   .stage-wrap {
     position: relative;
@@ -348,6 +365,14 @@
     max-width: 90vw; text-align: center;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  .a11y-zoom-btn {
+    position: absolute; top: 56px; left: 10px; z-index: 40;
+    background: rgba(15,23,42,0.78); color: #f8fafc; border: 1px solid rgba(255,255,255,0.28);
+    border-radius: 999px; padding: 5px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+  .a11y-zoom-btn:focus-visible { outline: 2px solid #fde047; outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -368,6 +393,7 @@
   </header>
 
   <section class="stage-card">
+    <div class="stage-viewport" id="stageViewport">
     <div class="stage-wrap" id="stageWrap">
       <canvas id="stage"></canvas>
       <div class="stage-hud-top">
@@ -382,6 +408,8 @@
       </div>
       <div class="fever-banner" id="feverBanner">기분 최고! 쓰담쓰담 콤보!</div>
       <div class="speech-bubble" id="speechBubble">머리·볼·몸통·신발·펫을 직접 눌러봐!</div>
+    </div>
+    <button type="button" id="a11yZoomBtn" class="a11y-zoom-btn" aria-label="화면 확대 배율 조절" aria-pressed="false" data-zoom-level="100">🔍 100%</button>
     </div>
 
     <div class="dex-bar" id="dexBar"></div>
@@ -585,7 +613,57 @@
   const IS_EMBED = new URLSearchParams(location.search).get('embed') === '1' || window.parent !== window;
   const PARENT_ORIGIN = (location.origin && location.origin !== 'null') ? location.origin : '*';
   let ACTIVE_KID_ID = null;
+  let IS_SYNCED_HOME = false;
   let STORAGE_KEY = 'today_mission_avatar_studio_v32';
+  const s90ImgCache = {};
+  let s90PreviewEquip = null;
+  const S90_FULL_ROOM_COLLECTIONS = {
+    season90_lt_explore: true,
+    season90_lt_studio: true,
+    season90_lt_starlab: true,
+    season90_lt_signature: true
+  };
+  function getSeason90Img(sku) {
+    if (!sku || typeof sku !== 'string') return null;
+    if (!s90ImgCache[sku]) {
+      const im = new Image();
+      im.onerror = () => {
+        if (!im._fallbackTried) {
+          im._fallbackTried = true;
+          im.src = `./assets/season90/${encodeURIComponent(sku)}.svg`;
+        }
+      };
+      im.src = `./assets/season90_hq/${encodeURIComponent(sku)}.webp`;
+      s90ImgCache[sku] = im;
+    }
+    return s90ImgCache[sku];
+  }
+  function getEffectiveSeason90Equipped() {
+    const base = (state && state.season90 && state.season90.equipped && typeof state.season90.equipped === 'object')
+      ? state.season90.equipped : {};
+    if (!s90PreviewEquip) return base;
+    const merged = Object.assign({}, base);
+    Object.keys(s90PreviewEquip).forEach((slot) => {
+      if (s90PreviewEquip[slot]) merged[slot] = s90PreviewEquip[slot];
+      else delete merged[slot];
+    });
+    return merged;
+  }
+  function drawS90Sprite(c, sku, x, y, dw, dh, alpha, alignY) {
+    const im = getSeason90Img(sku);
+    if (!im || !im.complete || !im.naturalWidth) return false;
+    const natW = im.naturalWidth, natH = im.naturalHeight;
+    const scale = Math.min(dw / natW, dh / natH);
+    const rw = natW * scale;
+    const rh = natH * scale;
+    const rx = x + (dw - rw) / 2;
+    const ry = alignY === 'bottom' ? (y + dh - rh) : (alignY === 'top' ? y : (y + (dh - rh) / 2));
+    c.save();
+    if (alpha != null) c.globalAlpha = alpha;
+    c.drawImage(im, rx, ry, rw, rh);
+    c.restore();
+    return true;
+  }
   function notifyCoinDelta(delta, note) {
     if (IS_EMBED && delta !== 0) {
       try { window.parent.postMessage({ type: 'TM_COIN_DELTA', delta, note }, PARENT_ORIGIN); } catch (_) {}
@@ -638,17 +716,19 @@
   let _isApplyingRemote = false;
   function saveState() {
     state.updatedAt = Date.now();
+    state.avatar_rev = (Number(state.avatar_rev) || 0) + 1;
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
     if (IS_EMBED && ACTIVE_KID_ID && !_isApplyingRemote) {
       clearTimeout(_avatarSyncTimer);
       const snapshot = JSON.stringify(state);
       const ts = state.updatedAt;
+      const rev = state.avatar_rev;
       const kidId = ACTIVE_KID_ID;
       _avatarSyncTimer = setTimeout(() => {
         try {
-          window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId, updatedAt: ts, avatarStateJson: snapshot }, PARENT_ORIGIN);
+          window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId, updatedAt: ts, rev, avatarStateJson: snapshot }, PARENT_ORIGIN);
         } catch (_) {}
-      }, 600);
+      }, 450);
     }
   }
 
@@ -729,17 +809,25 @@
   function discoverReaction(key) {
     if (state.discovered[key]) return;
     state.discovered[key] = true;
-    state.coins += 3;
-    notifyCoinDelta(3, '아바타 리액션 도감 발견');
     const done = Object.values(state.discovered).filter(Boolean).length;
     const label = (DEX_ITEMS.find(d => d.id === key) || {}).label || key;
-    showToast(`✨ 리액션 도감 발견! [${label}] +3 코인 (${done}/5)`);
+    if (IS_EMBED) {
+      addBond(4);
+      showToast(`✨ 리액션 도감 발견! [${label}] 친밀도 +4 (${done}/5)`);
+    } else {
+      state.coins += 3;
+      showToast(`✨ 리액션 도감 발견! [${label}] +3 체험 코인 (${done}/5)`);
+    }
     playNotes([783.99, 1046.5], 0.13, 'sine', 0.1);
     if (done === 5 && !state.allDexClaimed) {
       state.allDexClaimed = true;
-      state.coins += 10;
-      notifyCoinDelta(10, '아바타 리액션 도감 완성');
-      setTimeout(() => showToast('🏆 리액션 도감 5종 올클리어! 보너스 +10 코인!'), 1200);
+      if (IS_EMBED) {
+        addBond(10);
+        setTimeout(() => showToast('🏆 리액션 도감 5종 올클리어! 친밀도 보너스 UP!'), 1200);
+      } else {
+        state.coins += 10;
+        setTimeout(() => showToast('🏆 리액션 도감 5종 올클리어! 보너스 +10 체험 코인!'), 1200);
+      }
     }
   }
 
@@ -1739,8 +1827,103 @@
     }
     c.fillStyle = rm.tint; c.fillRect(0, 0, w, h);
 
+    // 1b. Season 90 Full-Bleed Backdrop & Full-Stage Collection Theme Layer
+    const s90Eq = getEffectiveSeason90Equipped();
+    if (s90Eq.bg) {
+      // Full-bleed atmospheric room replacement (cover-fill canvas, not a square icon pasted on top)
+      const bgS90 = getSeason90Img(s90Eq.bg);
+      if (bgS90 && bgS90.complete && bgS90.naturalWidth) {
+        c.save();
+        const scBg = Math.max(w / bgS90.naturalWidth, h / bgS90.naturalHeight) * 1.04;
+        const bw2 = bgS90.naturalWidth * scBg, bh2 = bgS90.naturalHeight * scBg;
+        c.globalAlpha = 0.96;
+        c.drawImage(bgS90, (w - bw2) / 2 - parX * 10, (h - bh2) / 2 - parY * 6, bw2, bh2);
+        // Subtle floor grounding gradient so character stands naturally in the scene
+        const fg = c.createLinearGradient(0, h * 0.68, 0, h);
+        fg.addColorStop(0, 'rgba(15,23,42,0)');
+        fg.addColorStop(1, 'rgba(15,23,42,0.34)');
+        c.fillStyle = fg;
+        c.fillRect(0, h * 0.68, w, h * 0.32);
+        c.restore();
+      }
+    }
+    if (s90Eq.collection) {
+      const colIm = getSeason90Img(s90Eq.collection);
+      if (S90_FULL_ROOM_COLLECTIONS[s90Eq.collection] && colIm && colIm.complete && colIm.naturalWidth) {
+        // Full-bleed 2D anime room transformation for HQ 72C/96C collection
+        c.save();
+        const scCol = Math.max(w / colIm.naturalWidth, h / colIm.naturalHeight) * 1.04;
+        const bw3 = colIm.naturalWidth * scCol, bh3 = colIm.naturalHeight * scCol;
+        c.drawImage(colIm, (w - bw3) / 2 - parX * 12, (h - bh3) / 2 - parY * 6, bw3, bh3);
+        const cg = c.createRadialGradient(w * 0.5, h * 0.38, w * 0.04, w * 0.5, h * 0.45, w * 0.65);
+        cg.addColorStop(0, 'rgba(253,224,71,0.14)');
+        cg.addColorStop(1, 'rgba(15,23,42,0.0)');
+        c.fillStyle = cg;
+        c.fillRect(0, 0, w, h);
+        c.restore();
+      } else {
+        c.save();
+        const cg = c.createRadialGradient(w * 0.5, h * 0.36, w * 0.05, w * 0.5, h * 0.45, w * 0.62);
+        cg.addColorStop(0, 'rgba(250,204,21,0.26)');
+        cg.addColorStop(0.55, 'rgba(99,102,241,0.14)');
+        cg.addColorStop(1, 'rgba(15,23,42,0.0)');
+        c.fillStyle = cg;
+        c.fillRect(0, 0, w, h);
+        c.restore();
+        drawS90Sprite(c, s90Eq.collection, w * 0.27, h * 0.04, w * 0.46, h * 0.36, 0.94);
+      }
+    }
+
     // 2. Room Decor Props (behind character & pet!)
     drawRoomProps(c, w, h, t);
+
+    // 2b. Season 90 Non-Overlapping Room Zones (Room upper-left, Milestone upper-right, Furniture lower-left, Prop lower-right)
+    if (s90Eq.room) {
+      if (s90Eq.room === 'season90_mid_rug') {
+        drawS90Sprite(c, s90Eq.room, w * 0.24, h * 0.72, w * 0.52, h * 0.22, 0.95);
+      } else {
+        drawS90Sprite(c, s90Eq.room, w * 0.04, h * 0.08, w * 0.22, h * 0.26, 0.96);
+      }
+    }
+    if (s90Eq.milestone) {
+      // Natural wooden wall shelf + soft warm ambient halo (no hard UI border box)
+      c.save();
+      const mx = w * 0.75, my = h * 0.17, mw = w * 0.20, mh = h * 0.23;
+      const mg = c.createRadialGradient(mx + mw * 0.5, my + mh * 0.45, 2, mx + mw * 0.5, my + mh * 0.45, mw * 0.65);
+      mg.addColorStop(0, 'rgba(253,224,71,0.28)');
+      mg.addColorStop(1, 'rgba(253,224,71,0)');
+      c.fillStyle = mg;
+      c.fillRect(mx - mw * 0.2, my - mh * 0.2, mw * 1.4, mh * 1.4);
+      // Warm walnut wood wall shelf plank directly under trophy base
+      c.fillStyle = '#5c3a21';
+      c.strokeStyle = '#3b2313';
+      c.lineWidth = 1.5;
+      c.beginPath();
+      if (c.roundRect) c.roundRect(mx + mw * 0.05, my + mh - 3, mw * 0.90, 8, 3);
+      else c.rect(mx + mw * 0.05, my + mh - 3, mw * 0.90, 8);
+      c.fill();
+      c.stroke();
+      c.restore();
+      drawS90Sprite(c, s90Eq.milestone, w * 0.75, h * 0.17, w * 0.20, h * 0.23, 0.99, 'bottom');
+    }
+    if (s90Eq.furniture) {
+      c.save();
+      c.fillStyle = 'rgba(15,10,6,0.28)';
+      c.beginPath();
+      c.ellipse(w * 0.175, h * 0.895, w * 0.135, h * 0.028, 0, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+      drawS90Sprite(c, s90Eq.furniture, w * 0.02, h * 0.50, w * 0.31, h * 0.41, 0.99, 'bottom');
+    }
+    if (s90Eq.prop) {
+      // v2.7.8: Keep tabletop/floor props compact and clearly smaller than the companion pet
+      const isCompactProp = ['season90_w03_b', 'season90_w08_b', 'season90_w13_b'].includes(s90Eq.prop);
+      const pw = isCompactProp ? w * 0.145 : w * 0.165;
+      const ph = isCompactProp ? h * 0.175 : h * 0.20;
+      const px = isCompactProp ? w * 0.79 : w * 0.775;
+      const py = isCompactProp ? h * 0.67 : h * 0.64;
+      drawS90Sprite(c, s90Eq.prop, px, py, pw, ph, 0.98, 'bottom');
+    }
 
     // 3. Ambient Particles
     ambientParticles.forEach(p => {
@@ -1844,10 +2027,47 @@
         c.restore();
       };
 
+      // Layer 0.5: Back-mounted backpack behind torso/shoulder (v2.7.8)
+      if (s90Eq.outfit === 'season90_mid_backpack') {
+        c.save();
+        c.filter = 'none'; c.shadowBlur = 0;
+        const tPivY = drawY + spec.torso.py * charH;
+        const tTop = (spec.torso.sy - spec.torso.py) * charH;
+        const tH = (spec.torso.ey - spec.torso.sy) * charH;
+        c.translate(0, tPivY);
+        c.rotate(tRot + idleSway);
+        const bpw = ch.style === 'sd' ? charW * 0.44 : charW * 0.34;
+        const bph = ch.style === 'sd' ? tH * 0.98 : tH * 0.88;
+        const bpx = ch.style === 'sd' ? (-bpw * 0.42 + charW * 0.14) : (-bpw * 0.44 + charW * 0.11);
+        const bpy = ch.style === 'sd' ? (tTop - tH * 0.10) : (tTop - tH * 0.02);
+        drawS90Sprite(c, s90Eq.outfit, bpx, bpy, bpw, bph, 0.98, 'top');
+        c.restore();
+      }
       // Layer 1: Legs
       drawSlice(spec.legs, 0, 0);
-      // Layer 2: Torso
+      // Layer 2: Torso + Season 90 Outfit / Body Layer
       drawSlice(spec.torso, tRot + idleSway, 0);
+      if ((s90Eq.outfit && s90Eq.outfit !== 'season90_mid_backpack') || s90Eq.body) {
+        c.save();
+        c.filter = 'none'; c.shadowBlur = 0;
+        const tPivY = drawY + spec.torso.py * charH;
+        const tTop = (spec.torso.sy - spec.torso.py) * charH;
+        const tH = (spec.torso.ey - spec.torso.sy) * charH;
+        c.translate(0, tPivY);
+        c.rotate(tRot + idleSway);
+        if (s90Eq.outfit && s90Eq.outfit !== 'season90_mid_backpack') {
+          const ow = ch.style === 'sd' ? charW * 0.39 : charW * 0.36;
+          const oh = ch.style === 'sd' ? tH * 0.92 : tH * 0.90;
+          const oy = ch.style === 'sd' ? (tTop - tH * 0.06) : (tTop + tH * 0.01);
+          drawS90Sprite(c, s90Eq.outfit, -ow / 2, oy, ow, oh, 0.98, 'top');
+        }
+        if (s90Eq.body) {
+          const bw3 = ch.style === 'sd' ? charW * 0.46 : charW * 0.32;
+          const bh3 = tH * 0.56;
+          drawS90Sprite(c, s90Eq.body, -bw3 / 2, tTop - tH * 0.04, bw3, bh3, 0.98);
+        }
+        c.restore();
+      }
       // Layer 3: Head + Blush + Hat (parented together!)
       const headPivY = drawY + spec.head.py * charH;
       const headOffY = (spec.head.sy - spec.head.py) * charH;
@@ -1873,6 +2093,40 @@
       // Wearable Headwear (follows head rotation & bounce!)
       c.filter = 'none'; c.shadowBlur = 0;
       drawHeadwear(c, state.hatId, ch.style, charW, charH, spec.head.py, t);
+      // Season 90 Head / Face Wearables (v2.7.8: per-type anchors for hats vs headphones vs small pins)
+      if (s90Eq.head) {
+        const SMALL_HEAD_PINS = new Set([
+          'season90_w04_a', 'season90_w05_a', 'season90_w07_a', 'season90_w08_a',
+          'season90_w10_a', 'season90_w11_a', 'season90_w12_a', 'season90_w13_a'
+        ]);
+        if (s90Eq.head === 'season90_w06_a') {
+          // Headphones: sit neatly over hair/crown without obscuring the character's eyes
+          const hw = ch.style === 'sd' ? charW * 0.62 : charW * 0.35;
+          const hh = ch.style === 'sd' ? charH * 0.28 : charH * 0.16;
+          const hyOff = ch.style === 'sd' ? (-spec.head.py * charH - charH * 0.025) : (-spec.head.py * charH - charH * 0.035);
+          drawS90Sprite(c, s90Eq.head, -hw / 2, hyOff, hw, hh, 0.99, 'bottom');
+        } else if (SMALL_HEAD_PINS.has(s90Eq.head)) {
+          // Small hair pins / pencil / brush / ticket / cloud / badge accents
+          const hw = ch.style === 'sd' ? charW * 0.28 : charW * 0.18;
+          const hh = ch.style === 'sd' ? charH * 0.15 : charH * 0.095;
+          const hxOff = ch.style === 'sd' ? (charW * 0.08) : (charW * 0.05);
+          const hyOff = ch.style === 'sd' ? (-spec.head.py * charH + charH * 0.055) : (-spec.head.py * charH + charH * 0.01);
+          drawS90Sprite(c, s90Eq.head, hxOff, hyOff, hw, hh, 0.99, 'center');
+        } else {
+          // Hats / berets / caps seated on crown
+          const hw = ch.style === 'sd' ? charW * 0.56 : charW * 0.33;
+          const hh = ch.style === 'sd' ? charH * 0.28 : charH * 0.15;
+          const hyOff = ch.style === 'sd' ? (-spec.head.py * charH - charH * 0.015) : (-spec.head.py * charH - charH * 0.04);
+          drawS90Sprite(c, s90Eq.head, -hw / 2 + (ch.style === 'sd' ? charW * 0.01 : 0), hyOff, hw, hh, 0.99, 'bottom');
+        }
+      }
+      if (s90Eq.face) {
+        // Align face wearables (glasses/visor) directly over character eyes (just above cheek blush)
+        const fw = ch.style === 'sd' ? charW * 0.40 : charW * 0.25;
+        const fh = ch.style === 'sd' ? charH * 0.17 : charH * 0.09;
+        const eyeCenterY = ch.style === 'sd' ? ((0.392 - spec.head.py) * charH) : ((0.125 - spec.head.py) * charH);
+        drawS90Sprite(c, s90Eq.face, -fw / 2 - (ch.style === 'sd' ? charW * 0.008 : 0), eyeCenterY - fh / 2, fw, fh, 0.99);
+      }
       c.restore();
 
       c.restore();
@@ -1932,6 +2186,12 @@
         c.scale(psx * (1 + pBreath), psy * (1 - pBreath));
         c.shadowColor = 'rgba(0,0,0,0.35)'; c.shadowBlur = 12;
         c.drawImage(pIm, -pW / 2, -pH, pW, pH);
+        if (s90Eq.pet_acc) {
+          // Wearable pet collar/bow mounted directly on the pet's neck (follows jump/tilt/bounce!)
+          const paw = pW * 0.44;
+          const pah = pH * 0.36;
+          drawS90Sprite(c, s90Eq.pet_acc, -paw / 2 - pW * 0.075, -pH * 0.49, paw, pah, 0.99);
+        }
         c.restore();
       }
     }
@@ -1959,6 +2219,19 @@
         c.restore();
       }
     }
+    if (s90PreviewEquip && !forExport) {
+      c.save();
+      c.fillStyle = 'rgba(79,70,229,0.9)';
+      c.beginPath();
+      if (c.roundRect) c.roundRect(12, 12, 142, 28, 14);
+      else c.rect(12, 12, 142, 28);
+      c.fill();
+      c.fillStyle = '#ffffff';
+      c.font = '700 12px Pretendard, sans-serif';
+      c.textAlign = 'center';
+      c.fillText('✨ 미리 입어보기 중', 83, 30);
+      c.restore();
+    }
     c.restore();
   }
 
@@ -1969,6 +2242,27 @@
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
+
+  // Accessible low-vision zoom control (100% -> 125% -> 150% -> 100%, bound ONCE outside rAF loop!)
+  (function initA11yZoom() {
+    const btn = document.getElementById('a11yZoomBtn');
+    if (!btn || btn.dataset.zoomBound === '1') return;
+    btn.dataset.zoomBound = '1';
+    const levels = [1, 1.25, 1.5];
+    let idx = 0;
+    btn.addEventListener('click', () => {
+      idx = (idx + 1) % levels.length;
+      const z = levels[idx];
+      const sw = document.getElementById('stageWrap');
+      if (sw) {
+        sw.style.transformOrigin = 'top center';
+        sw.style.transform = z === 1 ? '' : `scale(${z})`;
+      }
+      btn.textContent = `🔍 ${Math.round(z * 100)}%`;
+      btn.setAttribute('aria-pressed', z > 1 ? 'true' : 'false');
+      btn.dataset.zoomLevel = String(Math.round(z * 100));
+    });
+  })();
 
   // ==================== DIRECT HIT-ZONE DETECTION ====================
   const stageWrap = $('stageWrap');
@@ -2089,6 +2383,10 @@
     const item = list.find(x => x.id === id);
     if (!item) return;
     if (!state[ownedKey].includes(id)) {
+      if (IS_EMBED && IS_SYNCED_HOME && item.price > 0) {
+        showToast('동기화 가정에서는 다기기 코인 충돌을 막기 위해 유료 구매가 보류돼요. 보유 아이템은 그대로 쓸 수 있어요!');
+        return;
+      }
       if (state.coins < item.price) {
         playNotes([220, 180], 0.13, 'sawtooth', 0.06);
         showToast(`코인이 부족해요! (${item.price} 코인 필요 · 미션 성공이나 도감으로 모으세요)`);
@@ -2151,6 +2449,10 @@
       ...PETS.filter(x => !state.ownedPets.includes(x.id)).map(item => ({ k: 'ownedPets', set: () => state.petId = item.id, item }))
     ];
     if (!pool.length) { showToast('🏆 모든 꾸미기 아이템과 펫을 이미 다 모았어요!'); return; }
+    if (IS_EMBED && IS_SYNCED_HOME) {
+      showToast('동기화 가정에서는 다기기 코인 충돌을 막기 위해 뽑기 결제가 보류돼요. 보유 아이템은 그대로 쓸 수 있어요!');
+      return;
+    }
     if (state.coins < 10) { showToast('뽑기에는 10 코인이 필요해요! 미션 성공 버튼을 눌러보세요'); return; }
     state.coins -= 10;
     notifyCoinDelta(-10, '아바타 미스터리 뽑기');
@@ -2206,10 +2508,12 @@
       if (d.type === 'TM_SYNC_KID') {
         const nextKey = 'today_mission_avatar_studio_v32_' + String(d.kidId || 'default');
         const kidChanged = nextKey !== _lastSyncedKidKey;
+        IS_SYNCED_HOME = Boolean(d.isSyncedHome);
         if (nextKey !== STORAGE_KEY) {
           STORAGE_KEY = nextKey;
           ACTIVE_KID_ID = d.kidId;
           state = loadStateForKey(STORAGE_KEY);
+          s90PreviewEquip = null;
         } else {
           ACTIVE_KID_ID = d.kidId;
         }
@@ -2217,16 +2521,28 @@
         if (d.avatarState && typeof d.avatarState === 'object') {
           const remoteTs = Number(d.avatarState.updatedAt) || 0;
           const localTs = Number(state.updatedAt) || 0;
-          if (remoteTs > localTs) {
+          const remoteRev = Number(d.avatarState.avatar_rev) || 0;
+          const localRev = Number(state.avatar_rev) || 0;
+          const prevS90 = state.season90 || null;
+          if (remoteRev > localRev || (remoteRev === localRev && remoteTs >= localTs)) {
             _isApplyingRemote = true;
             try {
               state = Object.assign({}, defaultState, d.avatarState);
+              if (!state.season90 && prevS90) state.season90 = prevS90;
               localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
             } catch (_) {}
             finally { _isApplyingRemote = false; }
-          } else if (localTs > remoteTs && ACTIVE_KID_ID) {
+          } else if (ACTIVE_KID_ID) {
+            // Preserve parent's authoritative season90 namespace before pushing local legacy edits
+            if (d.avatarState.season90) state.season90 = d.avatarState.season90;
             try {
-              window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId: ACTIVE_KID_ID, updatedAt: localTs, avatarStateJson: JSON.stringify(state) }, PARENT_ORIGIN);
+              window.parent.postMessage({
+                type: 'TM_AVATAR_STATE_SAVE',
+                kidId: ACTIVE_KID_ID,
+                updatedAt: localTs,
+                rev: localRev,
+                avatarStateJson: JSON.stringify(state)
+              }, PARENT_ORIGIN);
             } catch (_) {}
           }
         }
@@ -2238,6 +2554,22 @@
         finally { _isApplyingRemote = false; }
         renderUI();
         if (kidChanged && d.kidName) showSpeech(`${d.kidName}의 비밀기지! 부위를 터치해봐 ✨`, 2400);
+      } else if (d.type === 'TM_AVATAR_STATE_ACK') {
+        if (d.kidId && d.kidId === ACTIVE_KID_ID) {
+          if (Number(d.rev) > (Number(state.avatar_rev) || 0)) state.avatar_rev = Number(d.rev);
+          if (d.season90 && typeof d.season90 === 'object') state.season90 = d.season90;
+          _isApplyingRemote = true;
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
+          finally { _isApplyingRemote = false; }
+        }
+      } else if (d.type === 'TM_AVATAR_PREVIEW_SEASON90') {
+        if (d.clear || !d.slot || !d.sku) {
+          s90PreviewEquip = null;
+        } else {
+          s90PreviewEquip = { [String(d.slot)]: String(d.sku) };
+          getSeason90Img(String(d.sku));
+          showSpeech(`✨ '${d.name || '아이템'}' 미리 입어보는 중!`, 2600);
+        }
       }
     });
     try { window.parent.postMessage({ type: 'TM_READY' }, PARENT_ORIGIN); } catch (_) {}

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="첫 방 배경"><title>첫 방 배경</title><defs><linearGradient id="g_w01d" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e0f2fe"/><stop offset="100%" stop-color="#bae6fd"/></linearGradient></defs><rect x="8" y="8" width="112" height="112" rx="14" fill="url(#g_w01d)" stroke="#0284c7" stroke-width="3"/>
+        <rect x="8" y="86" width="112" height="34" rx="8" fill="#fed7aa"/>
+        <rect x="24" y="22" width="44" height="44" rx="4" fill="#38bdf8" stroke="#ffffff" stroke-width="4"/>
+        <line x1="46" y1="22" x2="46" y2="66" stroke="#ffffff" stroke-width="3"/>
+        <line x1="24" y1="44" x2="68" y2="44" stroke="#ffffff" stroke-width="3"/>
+        <rect x="78" y="26" width="28" height="36" rx="3" fill="#fef08a" stroke="#f59e0b" stroke-width="2"/>
+        <polygon points="92,35 94,41 100,41 95,45 97,51 92,47 87,51 89,45 84,41 90,41" fill="#f59e0b"/>
+        <ellipse cx="64" cy="102" rx="36" ry="9" fill="#93c5fd"/></svg>

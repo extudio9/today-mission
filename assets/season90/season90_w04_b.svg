@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="작은 책더미"><title>작은 책더미</title><defs></defs><rect x="22" y="80" width="84" height="22" rx="4" fill="#2563eb" stroke="#1e3a8a" stroke-width="3"/>
+        <rect x="26" y="84" width="76" height="5" fill="#93c5fd"/>
+        <rect x="28" y="58" width="76" height="22" rx="4" fill="#16a34a" stroke="#14532d" stroke-width="3"/>
+        <rect x="32" y="62" width="68" height="5" fill="#bbf7d0"/>
+        <rect x="24" y="36" width="74" height="22" rx="4" fill="#dc2626" stroke="#7f1d1d" stroke-width="3"/>
+        <path d="M84 36 L84 52 L88 48 L92 52 L92 36 Z" fill="#fef08a"/></svg>

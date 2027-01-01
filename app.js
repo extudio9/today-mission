@@ -186,8 +186,10 @@
         if (!checkSpotPin()) return;
         closeModal();
         const res = S.approveCardReview(card.id);
-        if (res && S.getStorageHealth().lastSaveOk) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '부모님 확인 완료!');
-        else renderK1();
+        if (res && S.getStorageHealth().lastSaveOk) {
+          const actualDelta = res.coin ? Number(res.coin.delta) : (Number(res.granted) || 0);
+          openK3CompletionModal(kid, card.title, actualDelta, '부모님 확인 완료!', { cappedByLimit: Boolean(res.cappedByLimit), stampRecorded: Boolean(res.stampRecorded) });
+        } else renderK1();
       });
     }
     if (rejectBtn) {
@@ -486,6 +488,33 @@
       }
     }
   });
+
+  // P1 (v2.7.13): Validate and restore kid context safely (respects lockedHomeId, deleted kids, and hidden kids)
+  function isKidAccessibleOnDevice(kidId) {
+    if (!kidId) return null;
+    const kid = S.getKid(kidId);
+    if (!kid) return null;
+    const home = S.getHome(kid.home_id);
+    if (!home) return null;
+    const pref = S.getLocalPref();
+    if (pref && pref.lockedHomeId && kid.home_id !== pref.lockedHomeId) return null;
+    const visibleKids = S.getVisibleHomeKids(kid.home_id);
+    if (!Array.isArray(visibleKids) || !visibleKids.some((k) => k && k.id === kid.id)) return null;
+    return kid;
+  }
+
+  function resolveValidatedKidContext() {
+    const activeValid = isKidAccessibleOnDevice(activeKidId);
+    if (activeValid) return activeValid;
+    const pref = S.getLocalPref();
+    const lastValid = pref && pref.lastKidId ? isKidAccessibleOnDevice(pref.lastKidId) : null;
+    if (lastValid) {
+      activeKidId = lastValid.id;
+      return lastValid;
+    }
+    activeKidId = null;
+    return null;
+  }
 
   function navigate(route) {
     clearTimerLoop();
@@ -854,7 +883,11 @@
         card.status === 'pending_review' ? `부모 확인 대기 ⏳ (${formatFocusDuration(card.elapsed_sec || 0)})` :
         card.status === 'running' ? '진행 중' :
         card.status === 'skipped' ? '오늘은 여기까지' :
-        `${card.minutes}분 · 코인 ${card.coin_value}`;
+        (() => {
+          const gp = S.previewCardCoinGrant ? S.previewCardCoinGrant(card.id) : null;
+          if (gp && gp.cappedByLimit) return `${card.minutes}분 · 예상 ${gp.expected}C (상한 반영)`;
+          return `${card.minutes}분 · 코인 ${card.coin_value}`;
+        })();
 
       return `
         <div class="flip-card ${flipped ? 'flipped' : ''} ${esc(card.status)}" data-card-id="${esc(card.id)}">
@@ -890,9 +923,18 @@
 
     const streakDays = S.getKidStreak(kid.id);
     const weekStamps = S.getKidWeekStamps(kid.id);
+    const s90StateForBar = (typeof S.getKidSeason90State === 'function') ? S.getKidSeason90State(kid.id) : null;
+    const isS90OptedIn = Boolean(s90StateForBar && s90StateForBar.optedIn);
+    const weekAchievedCount = weekStamps.filter((stDay) => stDay.achieved).length;
+    const weekGoalDays = (s90StateForBar && s90StateForBar.activePreset && s90StateForBar.activePreset.recognizedDaysGoal) || 3;
+    const streakPillText = isS90OptedIn
+      ? (weekAchievedCount > 0
+          ? `🌟 이번 주 목표 ${weekAchievedCount}/${weekGoalDays}일 · 도장 누적`
+          : `🌱 이번 주 첫 도장 시작 (쉬는 날도 괜찮아!)`)
+      : (streakDays > 0 ? `🔥 ${streakDays}일 연속` : '🌱 오늘 시작!');
     const stampBarHtml = `
       <div class="week-stamp-bar">
-        <div class="streak-pill">${streakDays > 0 ? `🔥 ${streakDays}일 연속` : '🌱 오늘 시작!'}</div>
+        <div class="streak-pill">${streakPillText}</div>
         <div class="week-stamp-row">
           ${weekStamps.map((stDay) => `
             <div class="week-stamp ${stDay.achieved ? 'done' : ''} ${stDay.isToday ? 'today' : ''}" title="${stDay.label}요일">
@@ -983,7 +1025,10 @@
     if (minBtn && !minDone) {
       minBtn.addEventListener('click', () => {
         const res = S.completeMinimum(kid.id);
-        if (res && !res.already) openK3CompletionModal(kid, '최소선 출석', 1, '오늘도 살아 있는 날이야');
+        if (res && !res.already && res.ok !== false) {
+          const actualDelta = res.coin ? Number(res.coin.delta) : (Number(res.granted) || 0);
+          openK3CompletionModal(kid, '최소선 출석', actualDelta, '오늘도 살아 있는 날이야', { cappedByLimit: Boolean(res.cappedByLimit), stampRecorded: Boolean(res.stampRecorded) });
+        }
       });
     }
   }
@@ -1102,7 +1147,7 @@
         </div>
 
         <p class="timer-note">앱을 닫아도 시간이 계속 흘러요 · 00:00이 되면 아래 버튼을 눌러 완료해요</p>
-        <button type="button" class="btn btn-primary btn-full" id="btn-timer-done">다 했어 · +${card.coin_value || 1}</button>
+        <button type="button" class="btn btn-primary btn-full" id="btn-timer-done">다 했어 · +${(() => { const gp = S.previewCardCoinGrant ? S.previewCardCoinGrant(card.id) : null; return gp && gp.cappedByLimit ? `${gp.expected}C (상한)` : (card.coin_value || 1); })()}</button>
         <div class="timer-actions-sub">
           <button type="button" class="btn btn-outline" id="btn-timer-pause">${isPaused ? '다시 시작' : '잠깐 멈춤'}</button>
           <button type="button" class="btn btn-outline" id="btn-timer-stop">그만</button>
@@ -1160,7 +1205,7 @@
             <p class="muted" style="margin:0 0 14px;font-size:0.9rem;">
               <strong>${esc(card.title)}</strong><br/>
               실제 집중 시간: <strong>${esc(formatFocusDuration(elapsedSec))}</strong> (${pct}%)<br/>
-              부모님이 확인하면 <strong>+${card.coin_value}코인</strong>이 적립돼요!
+              ${(() => { const gp = S.previewCardCoinGrant ? S.previewCardCoinGrant(card.id) : null; if (gp && gp.cappedByLimit && gp.expected === 0) return '오늘/이번 주 계획 코인 상한에 도달해 추가 코인은 <strong>0C</strong>이지만 활동 도장은 기록돼요!'; if (gp && gp.cappedByLimit) return `상한을 반영해 부모님이 확인하면 <strong>+${gp.expected}코인</strong>이 적립돼요!`; return `부모님이 확인하면 <strong>+${card.coin_value}코인</strong>이 적립돼요!`; })()}
             </p>
             <div style="display:flex;flex-direction:column;gap:8px;">
               <button type="button" class="btn btn-primary btn-full" id="rev-notify">📲 부모님께 완료 알림 보내기 (카톡·문자)</button>
@@ -1175,8 +1220,10 @@
         return;
       }
       const res = S.completeCard(card.id, elapsedSec);
-      if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '스스로 해냈어! 👍');
-      else navigate('k1');
+      if (res) {
+        const actualDelta = res.coin ? Number(res.coin.delta) : (Number(res.granted) || 0);
+        openK3CompletionModal(kid, card.title, actualDelta, '스스로 해냈어! 👍', { cappedByLimit: Boolean(res.cappedByLimit), stampRecorded: Boolean(res.stampRecorded) });
+      } else navigate('k1');
     }
 
     document.getElementById('btn-timer-done').addEventListener('click', () => {
@@ -1279,7 +1326,9 @@
     return peers.slice(0, 4);
   }
 
-  function openK3CompletionModal(kid, title, coinGain, subtitle) {
+  function openK3CompletionModal(kid, title, coinGain, subtitle, opts) {
+    const actualGain = Math.max(0, Math.round(Number(coinGain) || 0));
+    const cappedByLimit = Boolean(opts && opts.cappedByLimit);
     const myWeekCoins = S.getWeekCoins(kid.id);
     const todayCards = S.ensureTodayCards(kid.id);
     const doneToday = todayCards.filter((c) => c.status === 'done').length;
@@ -1347,7 +1396,9 @@
         </div>
         <h2 class="celeb-headline">${esc(headline)}</h2>
         <p class="celeb-mission-sub">${esc(title)} · ${esc(subtitle)}!</p>
-        <div class="celeb-coin-burst tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> +${coinGain} 코인 획득!</div>
+        ${actualGain > 0
+          ? `<div class="celeb-coin-burst tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> +${actualGain} 코인 획득!${cappedByLimit ? ' (일일/주간 상한 적용)' : ''}</div>`
+          : `<div class="s90-notice" style="margin:10px 0;background:#F8FAFC;border-color:#CBD5E1;color:#334155;">✅ <strong>미션 완료 · 활동 도장 기록됨</strong><br/>오늘/이번 주 계획 코인 상한에 도달해 추가 코인은 <strong>0C</strong>입니다.</div>`}
         <p class="muted tabular" style="margin:8px 0 0;font-weight:700;">보유 코인 <strong>${S.getCoinBalance(kid.id)}코인</strong> · 이번 주 실천 <strong>${myWeekCoins}건</strong></p>
         ${stickerNote}
 
@@ -1370,8 +1421,10 @@
     const backdrop = document.getElementById('modal-backdrop');
     if (backdrop) backdrop.classList.add('celebration-mode');
 
-    startCelebrationFireworks();
-    if (S.getHomePref(kid.home_id).soundEnabled !== false) playVictoryFanfare();
+    if (actualGain > 0) {
+      startCelebrationFireworks();
+      if (S.getHomePref(kid.home_id).soundEnabled !== false) playVictoryFanfare();
+    }
 
     function replayBurst() {
       cheerSeed = (cheerSeed + 1) % buddyLinesPool.length;
@@ -1449,7 +1502,205 @@
         <div>${boardInner}</div>
         <div>${renderHomeGoalGaugeHtml(gaugeTitle, homeTotal, homeGoal, homePct, wk.reward_text)}</div>
       </div>
+      <div id="k4-season90-root"></div>
     `;
+    renderSeason90BoardInK4(kid);
+  }
+
+  let s90ShopFilter = 'all';
+
+  function renderSeason90BoardInK4(kid) {
+    const root = document.getElementById('k4-season90-root');
+    if (!root || !kid) return;
+    const cat = S.getSeason90Catalog();
+    if (!cat) {
+      root.innerHTML = `<div class="s90-card"><p class="muted" style="margin:0;font-size:0.84rem;">91일 성장판 데이터를 불러오는 중...</p></div>`;
+      S.loadSeason90Catalog().then((loaded) => { if (loaded) renderSeason90BoardInK4(kid); });
+      return;
+    }
+    const s90 = S.getKidSeason90State(kid.id);
+    if (!s90.optedIn) {
+      root.innerHTML = `
+        <div class="s90-card">
+          <div class="s90-head">
+            <h3 class="s90-title">🗓️ 91일(13주) 자기주도 성장판</h3>
+            <span class="badge">선택 시작</span>
+          </div>
+          <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">
+            기존 미션·코인·기록을 건드리지 않고, 오늘부터 91일 성장판과 무료 스타터 선물(첫 활동 · 서로 다른 3일 활동)을 시작할 수 있어요.
+          </p>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-s90-optin">🌱 오늘부터 91일 성장판 시작하기</button>
+        </div>
+      `;
+      const optBtn = document.getElementById('btn-s90-optin');
+      if (optBtn) {
+        optBtn.addEventListener('click', () => {
+          const r = S.optInSeason90(kid.id);
+          if (r.ok) {
+            showToast('🌱 91일 성장판이 시작되었어요! 첫 미션을 완료하면 무료 선물이 열려요.');
+            renderSeason90BoardInK4(kid);
+            postKidToAvatarFrame();
+          } else {
+            showToast('시작 저장에 실패했어요. 저장 공간을 확인해 주세요.');
+          }
+        });
+      }
+      return;
+    }
+    const starter = S.getStarterFreeStatus(kid.id);
+    const todayStrNow = S.formatDateLocal(new Date());
+    const stampDates = Object.keys(s90.stampsByDate || {}).filter((d) => !s90.startDate || d >= s90.startDate).sort();
+    const stampCount = stampDates.length;
+    const elapsedWeek = Math.max(1, Math.min(13, S.getSeason90ElapsedWeek(s90.startDate || todayStrNow, todayStrNow) || 1));
+    const currentWeek = elapsedWeek;
+    const weekItems = cat.items.filter((it) => it.week === currentWeek && it.kind === 'free_milestone');
+    const themeName = (weekItems[0] && weekItems[0].theme) || '시작';
+    const nextMilestone = cat.items.find((it) => it.kind === 'free_milestone' && !s90.claimedMilestones.includes(it.sku));
+    const nextMilestoneDays = nextMilestone ? (nextMilestone.week === 1 ? 1 : (nextMilestone.week - 1) * 3) : 0;
+    const nextMilestoneNeed = nextMilestone ? Math.max(0, nextMilestoneDays - stampCount) : 0;
+
+    // Rest & return friendly encouragement (zero penalty)
+    let restBannerHtml = '';
+    if (stampDates.length > 0) {
+      const lastDate = stampDates[stampDates.length - 1];
+      const todayStr = S.formatDateLocal(new Date());
+      const diffDays = Math.floor((Date.parse(todayStr + 'T12:00:00Z') - Date.parse(lastDate + 'T12:00:00Z')) / 86400000);
+      if (diffDays >= 2) {
+        restBannerHtml = `<div class="s90-notice" style="background:#ECFDF5;border-color:#A7F3D0;color:#065F46;">🌱 쉬었다가 다시 와도 괜찮아! 지금까지 모은 도장 <strong>${stampCount}개</strong>와 무료 성장 기록은 그대로 이어져요.</div>`;
+      }
+    }
+
+    // Starter free-choice picker UI (1st completion & 3rd activity, guaranteed 1-time)
+    const renderStarterBox = (info, title, desc) => {
+      if (!info.eligible || info.claimed || !info.options.length) return '';
+      const ownedAll = info.options.every((opt) => ownedSet.has(opt.sku));
+      if (ownedAll) return '';
+      return `
+        <div class="s90-starter-box" data-starter-stage="${esc(info.stage)}">
+          <div style="font-weight:900;font-size:0.92rem;color:#92400E;">🎁 ${esc(title)} (무료 1회 선택)</div>
+          <div class="muted" style="font-size:0.8rem;margin-top:2px;">${esc(desc)}</div>
+          <div class="s90-starter-choices">
+            ${info.options.map((opt) => `
+              <div class="s90-item" style="background:#FFFFFF;">
+                <img src="./${esc(opt.asset)}" alt="${esc(opt.name)}" />
+                <div class="s90-item-name">${esc(opt.name)}</div>
+                <button type="button" class="btn btn-primary btn-sm" data-claim-starter="${esc(info.stage)}" data-starter-sku="${esc(opt.sku)}">무료 선택 · 착용</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    };
+
+    const starterHtml =
+      renderStarterBox(starter.firstCompletion, '첫 미션 완료 선물 도착!', '둘 중 마음에 드는 선물을 하나 골라 바로 착용해 보세요.') +
+      renderStarterBox(starter.thirdActivity, '서로 다른 3일 활동 달성 선물 도착!', '3일 동안 꾸준히 찾아온 걸 축하해요! 하나를 골라 바로 착용해 보세요.');
+
+    const milestoneStages = S.getFreeMilestoneChoiceStatus ? S.getFreeMilestoneChoiceStatus(kid.id) : [];
+    const pendingMilestoneChoices = Array.isArray(milestoneStages) ? milestoneStages.filter((st) => st.eligible && !st.claimedSku && !st.allOptionsOwned && st.options && st.options.length > 0) : [];
+    const milestoneChoiceHtml = pendingMilestoneChoices.slice(0, 2).map((ch) => `
+      <div class="s90-starter-box" style="background:#EEF2FF;border-color:#C7D2FE;" data-ms-choice-week="${ch.week}">
+        <div style="font-weight:900;font-size:0.92rem;color:#3730A3;">🏆 ${ch.week}주차 무료 성취 선물 선택 (${ch.options.length}종 중 1개 무료)</div>
+        <div class="muted" style="font-size:0.8rem;margin-top:2px;">도장 ${ch.neededDays}일 달성! 원하는 성취 아이템을 직접 골라 바로 꾸며 보세요.</div>
+        <div class="s90-starter-choices">
+          ${ch.options.map((opt) => `
+            <div class="s90-item" style="background:#FFFFFF;">
+              <img src="./${esc(opt.asset)}" alt="${esc(opt.name)}" />
+              <div class="s90-item-name">${esc(opt.name)}</div>
+              <button type="button" class="btn btn-primary btn-sm" data-claim-ms-week="${ch.week}" data-claim-ms-sku="${esc(opt.sku)}">무료 선택 · 착용</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `).join('');
+
+    const syncedFreeGuideHtml = S.canSync(kid.home_id)
+      ? `<div class="s90-notice" style="background:#F0F9FF;border-color:#BAE6FD;color:#075985;margin-bottom:8px;">🌱 <strong>동기화 가정 무료 성장 안내:</strong> 유료 상점 결제는 다기기 안전을 위해 보류되지만, 스타터 선물 2종과 13주 단계별 무료 성취 선택(각 2~3종), 착용·해제·미리보기는 모두 정상 이용할 수 있어요.</div>`
+      : '';
+
+    // Equipped Season 90 items bar
+    const eqSlots = Object.entries(s90.equipped || {}).map(([slot, sku]) => {
+      const it = cat.items.find((x) => x.sku === sku);
+      return it ? { slot, item: it } : null;
+    }).filter(Boolean);
+
+    const eqHtml = eqSlots.length > 0
+      ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">${eqSlots.map(({ slot, item }) => `
+          <div style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:12px;background:#EEF2FF;border:1px solid #C7D2FE;font-size:0.8rem;">
+            <img src="./${esc(item.asset)}" alt="${esc(item.name)}" style="width:24px;height:24px;" />
+            <strong>${esc(item.name)}</strong>
+            <button type="button" class="btn btn-outline btn-sm" style="padding:2px 6px;font-size:0.72rem;" data-unequip-slot="${esc(slot)}">해제</button>
+          </div>
+        `).join('')}</div>`
+      : `<p class="muted" style="margin:6px 0 0;font-size:0.8rem;">아직 착용 중인 90일 아이템이 없어요. 무료 선물을 고르거나 마켓에서 꾸며보세요!</p>`;
+
+    // Family choice milestone note if enabled in active preset
+    const fcHtml = (s90.activePreset && s90.activePreset.familyChoiceEnabled && Array.isArray(s90.activePreset.familyChoices))
+      ? `<div style="margin-top:10px;padding:10px;border-radius:12px;background:#F8FAFC;border:1px solid #E2E8F0;font-size:0.8rem;">
+          <strong>🏡 가족 선택 마일스톤 후보:</strong> ${s90.activePreset.familyChoices.map((c) => esc(c)).join(' · ')}
+         </div>`
+      : '';
+
+    root.innerHTML = `
+      <div class="s90-card">
+        <div class="s90-head">
+          <h3 class="s90-title">🗓️ 91일 성장판 · ${currentWeek}주차 (${esc(themeName)})</h3>
+          <span class="badge ok">활동 도장 ${stampCount}일 · 무료 성취 ${s90.claimedMilestones.length}/13</span>
+        </div>
+        ${syncedFreeGuideHtml}
+        ${restBannerHtml}
+        ${starterHtml}
+        ${milestoneChoiceHtml}
+        <p class="muted" style="margin:0 0 8px;font-size:0.82rem;">
+          ${nextMilestone
+            ? `다음 무료 성취: <strong>${esc(nextMilestone.name)}</strong> (${nextMilestoneNeed > 0 ? `도장 ${nextMilestoneNeed}일 더 모으면 무료 해금` : '곧 해금'})`
+            : '🎉 13주 무료 성취를 모두 달성했어요!'}
+        </p>
+        <div style="font-weight:800;font-size:0.84rem;margin-top:8px;">✨ 지금 착용 중인 90일 아이템</div>
+        ${eqHtml}
+        ${fcHtml}
+      </div>
+    `;
+
+    root.querySelectorAll('[data-claim-starter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const stage = btn.getAttribute('data-claim-starter');
+        const sku = btn.getAttribute('data-starter-sku');
+        const res = S.claimStarterFreeReward(kid.id, stage, sku, true);
+        if (res.ok) {
+          showToast(`🎁 ${res.item.name}을(를) 무료로 받고 착용했어요!`);
+          renderSeason90BoardInK4(kid);
+          postKidToAvatarFrame();
+        } else {
+          showToast('이미 선택했거나 받을 수 없는 선물이에요');
+        }
+      });
+    });
+    root.querySelectorAll('[data-claim-ms-week]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const wkNum = Number(btn.getAttribute('data-claim-ms-week'));
+        const sku = btn.getAttribute('data-claim-ms-sku');
+        const res = S.claimFreeMilestoneChoice(kid.id, wkNum, sku, true);
+        if (res.ok) {
+          showToast(`🏆 ${wkNum}주차 무료 성취 '${res.item.name}'을(를) 받고 착용했어요!`);
+          renderSeason90BoardInK4(kid);
+          postKidToAvatarFrame();
+        } else {
+          showToast('이미 선택했거나 아직 해금되지 않은 선물이에요');
+        }
+      });
+    });
+    root.querySelectorAll('[data-unequip-slot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const slot = btn.getAttribute('data-unequip-slot');
+        const res = S.unequipSeason90Slot(kid.id, slot);
+        if (res.ok) {
+          showToast('착용을 해제했어요');
+          renderSeason90BoardInK4(kid);
+          postKidToAvatarFrame();
+        }
+      });
+    });
   }
 
   // ---- K5: 마켓 ----
@@ -1466,15 +1717,31 @@
         kidId: kid.id,
         homeId: kid.home_id,
         kidName: kid.name,
+        isSyncedHome: S.canSync(kid.home_id),
         coins: S.getCoinBalance(kid.id),
         avatarState: S.parseAvatarState(kid.avatar_state)
       }, targetOrigin);
     } catch (_) {}
   }
 
+  function sendAvatarSeason90Preview(slot, sku, name, clear) {
+    const frame = document.getElementById('avatar-studio-frame');
+    if (!frame || !frame.contentWindow) return;
+    try {
+      const targetOrigin = location.protocol.startsWith('http') ? location.origin : '*';
+      frame.contentWindow.postMessage({
+        type: 'TM_AVATAR_PREVIEW_SEASON90',
+        slot: slot || '',
+        sku: sku || '',
+        name: name || '',
+        clear: Boolean(clear)
+      }, targetOrigin);
+    } catch (_) {}
+  }
+
   function renderK6() {
-    const kid = S.getKid(activeKidId);
-    if (!kid) { go('k0'); return; }
+    const kid = resolveValidatedKidContext();
+    if (!kid) { navigate('k0'); return; }
     applyKidTheme(kid);
     const el = document.getElementById('screen-k6');
     let frame = document.getElementById('avatar-studio-frame');
@@ -1495,18 +1762,37 @@
     if (d.type === 'TM_READY') {
       postKidToAvatarFrame();
     } else if (d.type === 'TM_AVATAR_STATE_SAVE' && d.kidId && d.avatarStateJson) {
-      S.saveKidAvatarState(d.kidId, d.avatarStateJson, d.updatedAt);
+      const saved = S.saveKidAvatarState(d.kidId, d.avatarStateJson, d.updatedAt, d.rev);
+      if (saved && avFrame && avFrame.contentWindow) {
+        const latestKid = S.getKid(d.kidId);
+        const latestAv = latestKid ? S.parseAvatarState(latestKid.avatar_state) : null;
+        try {
+          const targetOrigin = location.protocol.startsWith('http') ? location.origin : '*';
+          avFrame.contentWindow.postMessage({
+            type: 'TM_AVATAR_STATE_ACK',
+            kidId: d.kidId,
+            rev: (latestAv && latestAv.avatar_rev) || 0,
+            season90: (latestAv && latestAv.season90) || null
+          }, targetOrigin);
+        } catch (_) {}
+      }
     } else if (d.type === 'TM_COIN_DELTA' && activeKidId) {
       const kid = S.getKid(activeKidId);
       if (!kid) return;
       const delta = Math.trunc(Number(d.delta || 0));
       if (!delta) return;
-      if (delta < 0 && S.getCoinBalance(kid.id) + delta < 0) {
-        showToast('보유 코인이 부족해요');
+      if (delta < 0) {
+        const res = S.spendLegacyAvatarCoin(kid.id, -delta, d.note || '아바타 비밀기지');
+        if (!res || !res.ok) {
+          showToast((res && res.message) || '보유 코인이 부족하거나 사용할 수 없어요');
+          postKidToAvatarFrame();
+          return;
+        }
+      } else {
+        // P1 (v2.7.5): Block arbitrary positive coin grants from avatar iframe (coins only via mission/parent flows)
         postKidToAvatarFrame();
         return;
       }
-      S.appendParentCoin(kid.home_id, kid.id, delta < 0 ? 'cancel' : 'bonus', delta, d.note || '아바타 비밀기지');
       renderTopbar();
       postKidToAvatarFrame();
     }
@@ -1530,21 +1816,25 @@
       el.innerHTML = `
         <div class="panel market-lock-card">
           <div class="market-lock-icon">🛍️</div>
-          <h2 style="margin:0 0 8px;">토요일에 열려</h2>
-          <p class="muted" style="margin:0 0 18px;">지금 모아둔 내 코인 <strong class="tabular">${myBalance}개</strong></p>
+          <h2 style="margin:0 0 8px;">가족 보상 마켓은 토요일에 열려</h2>
+          <p class="muted" style="margin:0 0 10px;">지금 모아둔 내 코인 <strong class="tabular">${myBalance}개</strong> · 아래 <strong>90일 아바타 상점</strong>은 평일에도 상시 이용할 수 있어요!</p>
           <button type="button" class="btn btn-soft" id="btn-back-today">오늘 카드로 가기</button>
         </div>
+        <div id="k5-season90-shop"></div>
       `;
       document.getElementById('btn-back-today').addEventListener('click', () => navigate('k1'));
+      renderSeason90ShopInK5(kid);
       return;
     }
 
+    const pendingRewardCost = S.getPendingRewardCoinCost ? S.getPendingRewardCoinCost(kid.id) : 0;
+    const availableBalance = Math.max(0, myBalance - pendingRewardCost);
     const items = S.getState().reward.filter((r) =>
-      r.home_id === home.id && (!r.target_kid_id || r.target_kid_id === 'all' || r.target_kid_id === kid.id)
+      r.home_id === home.id && !r.deleted && r.status !== 'deleted' && (!r.target_kid_id || r.target_kid_id === 'all' || r.target_kid_id === kid.id)
     );
 
     const cardsHtml = items.map((r) => {
-      const canReq = r.status === 'open' && myBalance >= Number(r.price) && usedCap < cap;
+      const canReq = r.status === 'open' && availableBalance >= Number(r.price) && usedCap < cap;
       let actionHtml = '';
       if (r.status === 'requested' && r.requested_by === kid.id) actionHtml = `<span class="badge warn">승인 대기 중</span>`;
       else if (r.status === 'approved' && r.requested_by === kid.id) actionHtml = `<span class="badge ok">승인됨</span>`;
@@ -1593,6 +1883,167 @@
           if (res.ok) showToast('신청이 들어갔어');
           else showToast(res.reason || '신청할 수 없어');
           renderK5();
+        });
+      });
+    });
+
+    let s90Root = document.getElementById('k5-season90-shop');
+    if (!s90Root) {
+      s90Root = document.createElement('div');
+      s90Root.id = 'k5-season90-shop';
+      document.getElementById('screen-k5').appendChild(s90Root);
+    }
+    renderSeason90ShopInK5(kid);
+  }
+
+  function renderSeason90ShopInK5(kid) {
+    const root = document.getElementById('k5-season90-shop');
+    if (!root || !kid) return;
+    const cat = S.getSeason90Catalog();
+    if (!cat) {
+      root.innerHTML = `<div class="s90-card"><p class="muted" style="margin:0;">90일 상점 카탈로그를 불러오는 중...</p></div>`;
+      S.loadSeason90Catalog().then((loaded) => { if (loaded) renderSeason90ShopInK5(kid); });
+      return;
+    }
+    const s90 = S.getKidSeason90State(kid.id);
+    const spendable = S.getCoinBalance(kid.id);
+    const pendingCoins = S.getPendingCoins(kid.id);
+    const isSynced = S.canSync(kid.home_id);
+    const favItem = s90.favoriteSku ? cat.items.find((it) => it.sku === s90.favoriteSku) : null;
+    const favEta = favItem ? S.getFavoriteGoalPaceEta(kid.id) : null;
+
+    const filterItems = (items) => {
+      if (s90ShopFilter === 'free') return items.filter((it) => it.freeUnlock || it.price === 0);
+      if (s90ShopFilter === 'tier1') return items.filter((it) => it.price >= 6 && it.price <= 12);
+      if (s90ShopFilter === 'mid') return items.filter((it) => it.price >= 15 && it.price <= 24);
+      if (s90ShopFilter === 'tier2') return items.filter((it) => it.price >= 30 && it.price <= 48);
+      if (s90ShopFilter === 'long') return items.filter((it) => it.price >= 72);
+      return items;
+    };
+    const visibleItems = filterItems(cat.items);
+    const equippedSet = new Set(Object.values(s90.equipped || {}));
+
+    root.innerHTML = `
+      <div class="s90-card">
+        <div class="s90-head">
+          <h3 class="s90-title">${isSynced ? '🛍️ 90일 아바타 상점 (동기화 가정: 유료 구매 보류 · 무료 보상 이용)' : '🛍️ 90일 아바타 상점 (상시 구매)'}</h3>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="badge ok tabular">사용 가능 ${spendable}C</span>
+            ${pendingCoins > 0 ? `<span class="badge warn tabular">확인 대기 ${pendingCoins}C</span>` : ''}
+          </div>
+        </div>
+        ${isSynced ? `<div class="s90-notice">🔒 <strong>동기화 가정 안전 보류:</strong> 구글 시트 동기화가 연결된 가정에서는 다기기 동시 구매 충돌을 막기 위해 유료 상점 결제가 보류됩니다(잔액·소유권 안전 보존). 무료 성취·착용·목표 찜은 정상 이용 가능해요.</div>` : ''}
+        ${favItem ? `<div style="margin-bottom:10px;padding:10px;border-radius:12px;background:#EEF2FF;border:1px solid #C7D2FE;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:0.82rem;">
+          <span>⭐ <strong>찜한 목표:</strong> ${esc(favItem.name)} (${favItem.price}C · ${esc((favEta && favEta.label) || (isSynced && !favItem.freeUnlock ? '동기화 가정 유료 구매 보류 중' : (spendable >= favItem.price ? '지금 바로 교환할 수 있어요!' : `${favItem.price - spendable}C 남음`)))})</span>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-s90-clear-fav">찜 해제</button>
+        </div>` : ''}
+        <div class="s90-tabs">
+          <button type="button" class="s90-tab ${s90ShopFilter === 'all' ? 'active' : ''}" data-s90-tab="all">전체 (${cat.items.length})</button>
+          <button type="button" class="s90-tab ${s90ShopFilter === 'free' ? 'active' : ''}" data-s90-tab="free">무료·스타터</button>
+          <button type="button" class="s90-tab ${s90ShopFilter === 'tier1' ? 'active' : ''}" data-s90-tab="tier1">6~12C</button>
+          <button type="button" class="s90-tab ${s90ShopFilter === 'mid' ? 'active' : ''}" data-s90-tab="mid">18C 중급세트</button>
+          <button type="button" class="s90-tab ${s90ShopFilter === 'tier2' ? 'active' : ''}" data-s90-tab="tier2">30~48C</button>
+          <button type="button" class="s90-tab ${s90ShopFilter === 'long' ? 'active' : ''}" data-s90-tab="long">72~96C 장기목표</button>
+        </div>
+        <div class="s90-grid">
+          ${visibleItems.map((it) => {
+            const owned = s90.ownedSkus.includes(it.sku);
+            const equipped = equippedSet.has(it.sku);
+            const isFav = s90.favoriteSku === it.sku;
+            return `
+              <div class="s90-item ${owned ? 'owned' : ''} ${equipped ? 'equipped' : ''}">
+                <img src="./${esc(it.asset)}" alt="${esc(it.name)}" />
+                <div class="s90-item-name">${esc(it.name)}</div>
+                <div class="s90-item-meta">${it.freeUnlock ? '무료 성취' : `${it.price}C`} · ${esc(it.theme)}</div>
+                <div class="s90-item-actions">
+                  ${owned
+                    ? `<button type="button" class="btn ${equipped ? 'btn-outline' : 'btn-primary'} btn-sm" data-s90-equip="${esc(it.sku)}" data-s90-slot="${esc(it.slot || 'prop')}">${equipped ? '해제' : '착용'}</button>`
+                    : (!it.freeUnlock
+                      ? `<button type="button" class="btn btn-dark btn-sm" data-s90-preview="${esc(it.sku)}">미리보기</button>
+                         <button type="button" class="btn btn-outline btn-sm" data-s90-fav="${esc(it.sku)}">${isFav ? '⭐찜됨' : '찜'}</button>`
+                      : `<span class="badge">성장판 해금</span>`)}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+
+    const clearFavBtn = document.getElementById('btn-s90-clear-fav');
+    if (clearFavBtn) {
+      clearFavBtn.addEventListener('click', () => {
+        S.setFavoriteSeason90Goal(kid.id, '');
+        renderSeason90ShopInK5(kid);
+      });
+    }
+    root.querySelectorAll('[data-s90-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        s90ShopFilter = btn.getAttribute('data-s90-tab');
+        renderSeason90ShopInK5(kid);
+      });
+    });
+    root.querySelectorAll('[data-s90-fav]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sku = btn.getAttribute('data-s90-fav');
+        S.setFavoriteSeason90Goal(kid.id, s90.favoriteSku === sku ? '' : sku);
+        renderSeason90ShopInK5(kid);
+      });
+    });
+    root.querySelectorAll('[data-s90-equip]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sku = btn.getAttribute('data-s90-equip');
+        const slot = btn.getAttribute('data-s90-slot');
+        if (equippedSet.has(sku)) S.unequipSeason90Slot(kid.id, slot);
+        else S.equipSeason90Item(kid.id, sku);
+        renderSeason90ShopInK5(kid);
+        postKidToAvatarFrame();
+      });
+    });
+    root.querySelectorAll('[data-s90-preview]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sku = btn.getAttribute('data-s90-preview');
+        const item = cat.items.find((x) => x.sku === sku);
+        if (!item) return;
+        const canBuy = !isSynced && spendable >= item.price;
+        sendAvatarSeason90Preview(item.slot || 'prop', item.sku, item.name, false);
+        openModal(`
+          <div style="text-align:center;">
+            <img src="./${esc(item.asset)}" alt="${esc(item.name)}" style="width:168px;height:168px;margin:0 auto 10px;display:block;border-radius:18px;background:#F8FAFC;padding:8px;border:1px solid #E2E8F0;" />
+            <h2 style="margin:0 0 6px;">${esc(item.name)}</h2>
+            <p class="muted" style="margin:0 0 8px;">가격 <strong>${item.price}C</strong> · 사용 가능 잔액 <strong>${spendable}C</strong> · 슬롯 <strong>${esc(item.slot || 'prop')}</strong></p>
+            <button type="button" class="btn btn-outline btn-sm" id="s90-tryon-studio" style="margin-bottom:10px;">✨ 아바타 기지에서 바로 미리 입어보기</button>
+            ${isSynced ? `<div class="s90-notice" style="text-align:left;">동기화 연결 가정에서는 다기기 충돌 방지를 위해 유료 구매가 보류됩니다. 무료 보상·착용·목표 찜은 그대로 이용할 수 있어요.</div>` : ''}
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
+              <button type="button" class="btn btn-outline" id="s90-buy-cancel">취소</button>
+              <button type="button" class="btn btn-primary" id="s90-buy-confirm" ${canBuy ? '' : 'disabled'}>${isSynced ? '동기화 보류됨' : (spendable >= item.price ? `${item.price}C로 구매` : `${item.price - spendable}C 부족`)}</button>
+            </div>
+          </div>
+        `);
+        const tryOnBtn = document.getElementById('s90-tryon-studio');
+        if (tryOnBtn) {
+          tryOnBtn.addEventListener('click', () => {
+            closeModal();
+            navigate('k6');
+            setTimeout(() => sendAvatarSeason90Preview(item.slot || 'prop', item.sku, item.name, false), 220);
+            showToast(`✨ '${item.name}' 미리 입어보기 중! (구매 전 체험)`);
+          });
+        }
+        document.getElementById('s90-buy-cancel').addEventListener('click', () => {
+          sendAvatarSeason90Preview('', '', '', true);
+          closeModal();
+        });
+        document.getElementById('s90-buy-confirm').addEventListener('click', () => {
+          sendAvatarSeason90Preview('', '', '', true);
+          const res = S.purchaseSeason90Item(kid.id, item.sku, { autoEquip: true });
+          closeModal();
+          if (res.ok) postKidToAvatarFrame();
+          if (res.ok) {
+            showToast(`🎉 ${item.name} 구매 및 착용 완료!`);
+            renderK5();
+          } else {
+            showToast(res.message || '구매를 완료할 수 없었어요');
+          }
         });
       });
     });
@@ -1955,6 +2406,11 @@
           const elapsed = Number(c.elapsed_sec) || 0;
           const pct = Math.min(100, Math.round((elapsed / targetSec) * 100));
           const shortWarn = pct < 50;
+          const grantPv = S.previewCardReviewGrant(c.id);
+          const expectedCoin = grantPv ? grantPv.expected : c.coin_value;
+          const approveLabel = expectedCoin > 0
+            ? (grantPv && grantPv.cappedByLimit ? `✅ 확인 (+${expectedCoin}C·일부상한)` : `✅ 확인 (+${expectedCoin}C)`)
+            : '✅ 완료 인정 (+0C·상한 도달)';
           return `
             <div class="mission-edit-item" style="background:#FFFFFF;border-radius:12px;padding:10px 12px;margin-bottom:8px;border:1px solid ${shortWarn ? '#FCA5A5' : '#FDE68A'};display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
               <div style="flex:1 1 170px;min-width:0;overflow-wrap:anywhere;word-break:break-word;">
@@ -1962,10 +2418,11 @@
                 <div class="muted" style="font-size:0.81rem;">
                   실제 집중 <strong style="color:${shortWarn ? 'var(--danger)' : 'var(--ok)'};">${esc(formatFocusDuration(elapsed))}</strong> / 목표 ${c.minutes}분 (${pct}%)
                   ${shortWarn ? ' · <strong style="color:var(--danger);">⚠️ 조기 완료</strong>' : ' · 정상 집중'}
+                  ${grantPv && grantPv.cappedByLimit ? ` · <span>예상 지급 +${expectedCoin}C (원래 ${grantPv.requested}C, 주간/일일 상한 반영)</span>` : ''}
                 </div>
               </div>
               <div style="display:flex;flex-wrap:wrap;gap:6px;flex:0 1 auto;max-width:100%;">
-                <button type="button" class="btn btn-ok btn-sm" style="flex:1 1 auto;white-space:nowrap;" data-rev-approve="${esc(c.id)}">✅ 확인 (+${c.coin_value})</button>
+                <button type="button" class="btn btn-ok btn-sm" style="flex:1 1 auto;white-space:nowrap;" data-rev-approve="${esc(c.id)}">${approveLabel}</button>
                 <button type="button" class="btn btn-outline btn-sm" style="flex:1 1 auto;white-space:nowrap;" data-rev-reject="${esc(c.id)}">↩️ 다시</button>
               </div>
             </div>
@@ -2103,6 +2560,29 @@
         </div>
 
         <div class="panel">
+          <h3 style="margin:0 0 10px;font-size:1.05rem;">📊 주간 보호자 리포트 (예외 중심)</h3>
+          <p class="muted" style="margin:0 0 10px;font-size:0.8rem;">매주 5분 이내 점검용 요약입니다. 반복 승인 없이 예외 사항만 확인하세요.</p>
+          ${kids.map((k) => {
+            const rep = S.getWeeklyParentReport(home.id, k.id);
+            if (!rep) return '';
+            return `
+              <div class="s90-preset-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                  <div style="min-width:0;">
+                    <div style="font-weight:800;font-size:0.88rem;">${esc(k.avatar)} ${esc(k.name)} · 활동 ${rep.activeDays}/${rep.goalDays}일 · 필수 목표 달성 ${rep.requiredGoalDays || 0}일/${rep.goalDays}일 · 이번 주 +${rep.weekCoins}C</div>
+                    <div class="muted" style="font-size:0.78rem;">${rep.isProvisional ? `⏳ 진행 중 잠정(남은 예정일 ${rep.remainingScheduledDays}일) · ` : ''}${rep.pendingCount > 0 ? `확인 대기 ${rep.pendingCount}건 있음` : '예외 승인 없음'} · 추천 조정: <strong>${esc(rep.recommendationLabel || rep.recommendation)}</strong>${rep.pendingAdjustment ? ` · 🗓️ 다음 주(${esc(rep.pendingAdjustment.effectiveWeekStart)}) '${esc(rep.pendingAdjustment.choice)}' 예약됨` : ''}</div>
+                  </div>
+                  <span class="badge ${rep.hasException ? 'warn' : 'ok'}">${esc(rep.recommendationLabel || rep.recommendation)}</span>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  ${rep.options.map((opt) => `<button type="button" class="btn ${opt === rep.recommendation ? 'btn-primary' : 'btn-outline'} btn-sm" data-weekly-adj-kid="${esc(k.id)}" data-weekly-adj-choice="${esc(opt)}">${esc(opt)}</button>`).join('')}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+
+        <div class="panel">
           <h3 style="margin:0 0 12px;font-size:1.05rem;">최근 코인 기록 (10건)</h3>
           ${coinLogHtml}
         </div>
@@ -2120,9 +2600,47 @@
     });
     el.querySelectorAll('[data-rev-approve]').forEach((b) => {
       b.addEventListener('click', () => {
-        S.approveCardReview(b.dataset.revApprove);
-        showToast('미션 완료를 확인하고 코인을 지급했어요! 🎉');
+        const res = S.approveCardReview(b.dataset.revApprove);
+        if (res) {
+          const d = res.coin ? Number(res.coin.delta) : (Number(res.granted) || 0);
+          showToast(d > 0 ? `미션 완료를 확인하고 +${d}코인을 지급했어요! 🎉` : '미션 완료와 도장을 기록했어요 (일일/주간 코인 상한 도달: +0C)');
+        }
         renderP1();
+      });
+    });
+    el.querySelectorAll('[data-weekly-adj-choice]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const kId = b.getAttribute('data-weekly-adj-kid');
+        const choice = b.getAttribute('data-weekly-adj-choice');
+        const pv = S.previewWeeklyAdjustment(home.id, kId, choice);
+        if (!pv.ok) return showToast(pv.error || '조정 미리보기에 실패했어요');
+        openModal(`
+          <div>
+            <h2 style="margin:0 0 8px;font-size:1.15rem;">📊 다음 주 계획 조정 예약 (${esc(pv.kidName)})</h2>
+            <p style="margin:0 0 12px;font-size:0.9rem;">선택: <strong>${esc(pv.choice)}</strong> · 적용 시작: <strong>${esc(pv.effectiveWeekStart || '다음 주 월요일')}</strong> (이번 주 진행은 변경되지 않음)</p>
+            ${pv.beforeWorkload && pv.afterWorkload ? `
+            <div style="margin-bottom:10px;padding:8px 10px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;font-size:0.8rem;color:#1E3A8A;">
+              <div><strong>조정 전:</strong> 주 ${pv.beforeWorkload.goalDays}/${pv.beforeWorkload.scheduledDays}일 · 미션 ${pv.beforeWorkload.activeMissions}개 · 일 ${pv.beforeWorkload.dailyCoins}C / 주 최대 ${pv.beforeWorkload.weeklyCoins}C</div>
+              <div><strong>조정 후:</strong> 주 ${pv.afterWorkload.goalDays}/${pv.afterWorkload.scheduledDays}일 · 미션 ${pv.afterWorkload.activeMissions}개 · 일 ${pv.afterWorkload.dailyCoins}C / 주 최대 ${pv.afterWorkload.weeklyCoins}C</div>
+            </div>` : ''}
+            <div class="s90-notice" style="background:#F8FAFC;border-color:#CBD5E1;color:#334155;">${esc(pv.summary)}</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px;">
+              <button type="button" class="btn btn-outline" id="wk-adj-cancel">취소</button>
+              <button type="button" class="btn btn-primary" id="wk-adj-confirm">다음 주부터 예약</button>
+            </div>
+          </div>
+        `);
+        document.getElementById('wk-adj-cancel').addEventListener('click', closeModal);
+        document.getElementById('wk-adj-confirm').addEventListener('click', () => {
+          const res = S.applyWeeklyAdjustment(home.id, kId, choice);
+          closeModal();
+          if (res.ok) {
+            showToast(`🗓️ ${res.kidName} 다음 주(${res.effectiveWeekStart}) 계획을 '${res.choice}'(주 ${res.nextGoal}일)로 예약했어요!`);
+            renderP1();
+          } else {
+            showToast(res.error || '적용에 실패했어요');
+          }
+        });
       });
     });
     el.querySelectorAll('[data-rev-reject]').forEach((b) => {
@@ -2525,7 +3043,7 @@
       b.addEventListener('click', () => {
         const m = st.mission.find((x) => x.id === b.dataset.toggleM && x.home_id === home.id);
         if (!m) return;
-        m.active = !m.active; m.updated_at = new Date().toISOString();
+        m.active = !m.active; m.paused_by_weekly_adj = false; m.paused_by_weekly_adj_id = ''; m.updated_at = new Date().toISOString();
         S.save([{ table: 'mission', row: m }], home.id);
         renderP2();
       });
@@ -3064,7 +3582,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.7</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.7.13</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -3074,14 +3592,45 @@
           <button type="button" class="btn btn-outline btn-full" id="btn-del-home" style="color:var(--danger);border-color:#FECACA;">이 기기에서 ${esc(home.name)} 삭제</button>
         </div>
       </div>
+
+      <div class="panel" style="margin-top:16px;" id="s1-preset-panel">
+        <div class="s90-head">
+          <h3 style="margin:0;font-size:1.05rem;">🎯 90일 보상 프리셋 가져오기 · 다운로드 (보호자 전용)</h3>
+          <span class="badge ok">최초 3분 설정</span>
+        </div>
+        <p class="muted" style="margin:0 0 12px;font-size:0.84rem;">연령·강도별 프리셋(6종)을 미리보기 후 안전하게 적용합니다. 기존 기록·코인·동기화·역할은 그대로 유지되며 저장 오류 시 자동 롤백됩니다.</p>
+        <div class="row-inline" style="margin-bottom:10px;">
+          <div class="field" style="margin:0;">
+            <label>적용 대상 자녀</label>
+            <select class="select" id="s1-preset-kid">${S.getHomeKids(home.id).map((k) => `<option value="${esc(k.id)}">${esc(k.avatar)} ${esc(k.name)}</option>`).join('')}</select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label>내장 프리셋 6종 선택</label>
+            <select class="select" id="s1-preset-select">
+              <option value="">프리셋 선택...</option>
+              ${S.SEASON90_PRESET_MANIFEST.map((p) => `<option value="${esc(p.path)}">${esc(p.displayName)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <button type="button" class="btn btn-dark" id="btn-s1-preset-preview">미리보기 불러오기</button>
+          <label class="btn btn-outline" style="cursor:pointer;">
+            JSON 파일 가져오기 (.tm-preset.json)
+            <input type="file" id="input-s1-preset-file" accept=".json,.tm-preset.json,application/json" style="display:none;" />
+          </label>
+          <a href="./intro.html#presets" target="_blank" rel="noopener noreferrer" class="btn btn-soft" style="text-decoration:none;">📥 6종 프리셋 다운로드 안내</a>
+        </div>
+        <div id="s1-preset-preview-box"></div>
+      </div>
     `;
 
     bindParentTabs(el);
+    bindS1PresetPanel(home);
 
     document.getElementById('btn-copy-pair').addEventListener('click', () => {
       try {
         const code = S.encodePairCode(home.id);
-        copyTextSafe(code).then(() => showToast('연결 코드를 복사했어요! 새 기기에서 붙여넣으세요'));
+        copyTextSafe(code).then(() => showToast('연결 코드를 복사했어요! 새 자녀 기기에서 붙여넣으세요'));
         openModal(`
           <div style="text-align:left;">
             <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 ${esc(home.name)} 자녀 전용 기기 연결 코드</h2>
@@ -3209,6 +3758,16 @@
   }
 
   function render() {
+    if (['k1', 'k2', 'k4', 'k5', 'k6'].includes(currentRoute)) {
+      const validKid = resolveValidatedKidContext();
+      if (!validKid) {
+        const k6El = document.getElementById('screen-k6');
+        if (k6El && k6El.querySelector('#avatar-studio-frame')) k6El.innerHTML = '';
+        currentRoute = 'k0';
+        if (location.hash !== '#/k0') location.hash = '#/k0';
+        showToast('자녀 프로필을 먼저 선택해 주세요');
+      }
+    }
     renderTopbar();
     showScreen(currentRoute);
     switch (currentRoute) {
@@ -3227,8 +3786,177 @@
     }
   }
 
+
+  function bindS1PresetPanel(home) {
+    const previewBox = document.getElementById('s1-preset-preview-box');
+    const kidSel = document.getElementById('s1-preset-kid');
+    const presetSel = document.getElementById('s1-preset-select');
+    const btnLoad = document.getElementById('btn-s1-preset-preview');
+    const fileInput = document.getElementById('input-s1-preset-file');
+    if (!previewBox || !kidSel) return;
+
+    let activePreviewToken = null;
+    let previewReqGen = 0;
+    function invalidatePresetPreview(reason) {
+      previewReqGen += 1;
+      activePreviewToken = null;
+      previewBox.innerHTML = reason
+        ? `<div class="s90-notice" style="background:#FFFBEB;border-color:#FDE68A;color:#92400E;">${esc(reason)}</div>`
+        : '';
+    }
+    kidSel.addEventListener('change', () => invalidatePresetPreview('대상 자녀가 변경되어 미리보기를 초기화했어요. 다시 [미리보기]를 눌러 확인해 주세요.'));
+    if (presetSel) {
+      presetSel.addEventListener('change', () => invalidatePresetPreview('프리셋 선택이 변경되어 미리보기를 초기화했어요. 다시 [미리보기]를 눌러 확인해 주세요.'));
+    }
+
+    function renderPresetPreview(rawObj, sourcePath, expectedGen, selectedScheduleMode) {
+      if (expectedGen !== undefined && expectedGen !== previewReqGen) return;
+      const kidId = kidSel.value;
+      const isLightPreset = Boolean(rawObj && (rawObj.loadTier === 'light' || String(rawObj.presetId || '').includes('light')));
+      const schedMode = selectedScheduleMode || (isLightPreset ? '3d' : 'default');
+      const scheduleDaysOverride = isLightPreset ? (schedMode === '5d' ? '5day' : '3day') : null;
+      const pv = S.previewSeason90Preset(home.id, kidId, rawObj, { scheduleDaysOverride });
+      if (!pv.ok) {
+        activePreviewToken = null;
+        previewBox.innerHTML = `<div class="s90-notice" style="background:#FEF2F2;border-color:#FECACA;color:#991B1B;"><strong>프리셋 검증 실패:</strong><br/>${pv.errors.map((e) => esc(e)).join('<br/>')}</div>`;
+        return;
+      }
+      const token = `${previewReqGen}|${kidId}|${pv.presetId}|${sourcePath || 'file'}|${schedMode}`;
+      activePreviewToken = token;
+      const actionLabel = (act) => act === 'update_same_template'
+        ? '기존 동일 템플릿 갱신 (중복 없음)'
+        : (act === 'reactivate_same_template'
+          ? '비활성화된 동일 템플릿 재활성화 (중복 생성 안 함)'
+          : (act === 'conflict_same_title' ? '같은 제목 미션 발견 (자동 덮어쓰기 안 함)' : '새 미션으로 추가'));
+      const badgeLabel = (act) => act === 'update_same_template' ? '갱신' : (act === 'reactivate_same_template' ? '재활성화' : '신규');
+      previewBox.innerHTML = `
+        <div style="border:1px solid #CBD5E1;border-radius:14px;padding:12px;background:#F8FAFC;">
+          <div style="font-weight:900;font-size:0.94rem;margin-bottom:6px;">📋 대상: ${esc(pv.kidName)} · ${esc(pv.displayName)}</div>
+          <div style="font-size:0.8rem;color:#334155;line-height:1.5;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:#FFFFFF;border:1px solid #E2E8F0;">
+            <div>🗓️ <strong>예정 요일:</strong> ${esc(pv.scheduledDayLabels || '')}</div>
+            <div>🎯 <strong>인정 목표:</strong> ${esc(pv.missedDayPolicy || `주 ${pv.schedule.recognizedDaysGoal}일 인정`)}</div>
+            <div>🪙 <strong>실제 보상 속도:</strong> ${esc(pv.coinSpeedSummary || `일 ${pv.budget.dailyPlannedCap}C · 주 ${pv.budget.weeklyPlannedCap}C`)}</div>
+            <div>⭐ <strong>대표 찜 예상 기간:</strong> ${esc((pv.sampleGoalEta && pv.sampleGoalEta.label) || '')}</div>
+            <div class="muted" style="margin-top:2px;">현재 활성 기존 미션 ${pv.preservedExistingCount}건</div>
+          </div>
+          ${pv.isSyncedHome ? `<div class="s90-notice" style="margin-bottom:10px;">🔒 <strong>동기화 가정 안내:</strong> ${esc(pv.syncPaidShopNotice)}</div>` : ''}
+          ${isLightPreset ? `
+          <div style="margin-bottom:10px;padding:8px 10px;border-radius:10px;background:#EFF6FF;border:1px solid #BFDBFE;font-size:0.8rem;">
+            <div style="font-weight:800;margin-bottom:6px;">🗓️ 가벼운 리듬 주간 일정 선택</div>
+            <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;cursor:pointer;">
+              <input type="radio" name="s1-light-schedule" value="3d" ${schedMode === '3d' ? 'checked' : ''} />
+              <span><strong>주 3일 기본</strong> (월·수·금 · 주 15C 기준)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="radio" name="s1-light-schedule" value="5d" ${schedMode === '5d' ? 'checked' : ''} />
+              <span><strong>주 5일 선택</strong> (월~금 · 주 최대 25C)</span>
+            </label>
+          </div>` : ''}
+          <div style="margin-bottom:10px;padding:8px 10px;border-radius:10px;background:#FFFFFF;border:1px solid #E2E8F0;font-size:0.8rem;">
+            <div style="font-weight:800;margin-bottom:6px;">기존 미션 처리 방식 선택</div>
+            <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;cursor:pointer;">
+              <input type="radio" name="s1-apply-mode" value="keep_existing" checked />
+              <span>기존 미션 유지하고 추가 (과거 기록·코인 100% 보존)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="radio" name="s1-apply-mode" value="switch_recommended" />
+              <span>앞으로 계획만 추천으로 전환 (기존 미션은 비활성화, 과거 기록·코인 100% 보존)</span>
+            </label>
+          </div>
+          ${pv.items.map((it) => `
+            <div class="s90-preset-row">
+              <div style="min-width:0;">
+                <div style="font-weight:800;font-size:0.85rem;">${esc(it.incoming.title)} (${it.incoming.minutes}분 · +${it.incoming.coins}C)</div>
+                <div class="muted" style="font-size:0.76rem;">${actionLabel(it.action)}</div>
+              </div>
+              ${it.action === 'conflict_same_title' ? `
+                <select class="select" data-preset-choice="${esc(it.templateKey)}" style="max-width:200px;font-size:0.78rem;">
+                  <option value="create_new" selected>새 미션으로 추가 (안전)</option>
+                  ${it.canLinkExisting ? '<option value="link_existing">기존 활성 동일코인 미션 연결</option>' : ''}
+                </select>
+              ` : `<span class="badge ok">${badgeLabel(it.action)}</span>`}
+            </div>
+          `).join('')}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+            <button type="button" class="btn btn-primary" id="btn-s1-preset-apply">${esc(pv.kidName)}에게 이 프리셋 적용하기</button>
+            <button type="button" class="btn btn-outline" id="btn-s1-preset-cancel">취소</button>
+          </div>
+        </div>
+      `;
+      previewBox.querySelectorAll('input[name="s1-light-schedule"]').forEach((rad) => {
+        rad.addEventListener('change', () => {
+          renderPresetPreview(rawObj, sourcePath, previewReqGen, rad.value);
+        });
+      });
+      document.getElementById('btn-s1-preset-cancel').addEventListener('click', () => invalidatePresetPreview(''));
+      document.getElementById('btn-s1-preset-apply').addEventListener('click', () => {
+        if (activePreviewToken !== token || kidSel.value !== kidId || (sourcePath && presetSel && presetSel.value !== sourcePath)) {
+          invalidatePresetPreview('선택 항목이 변경되어 적용을 중단했어요. 다시 미리보기를 확인해 주세요.');
+          return;
+        }
+        const choices = {};
+        previewBox.querySelectorAll('[data-preset-choice]').forEach((sel) => {
+          choices[sel.getAttribute('data-preset-choice')] = sel.value;
+        });
+        const modeEl = previewBox.querySelector('input[name="s1-apply-mode"]:checked');
+        const applyMode = modeEl ? modeEl.value : 'keep_existing';
+        const res = S.applySeason90Preset(home.id, kidId, rawObj, choices, { applyMode, scheduleDaysOverride });
+        if (res.ok) {
+          activePreviewToken = null;
+          showToast(`🎯 ${pv.kidName}에게 ${res.displayName} 적용 완료!`);
+          const detailMsg = res.applyMode === 'switch_recommended'
+            ? `프리셋 미션 ${res.appliedMissions}개 반영(재활성화 ${res.reactivatedCount || 0}건), 기존 미션 ${res.softDeactivatedCount}건 비활성화(과거 기록·코인 100% 보존)`
+            : `프리셋 미션 ${res.appliedMissions}개 반영(재활성화 ${res.reactivatedCount || 0}건), 기존 미션 ${res.preservedExistingCount}건 보존`;
+          previewBox.innerHTML = `<div class="s90-notice" style="background:#ECFDF5;border-color:#A7F3D0;color:#065F46;">✅ 적용 완료! (${esc(detailMsg)})</div>`;
+        } else {
+          showToast(res.error || '프리셋 적용 실패');
+          previewBox.innerHTML = `<div class="s90-notice" style="background:#FEF2F2;border-color:#FECACA;color:#991B1B;">${esc(res.error || '프리셋 적용에 실패해 원래대로 되돌렸습니다.')}</div>`;
+        }
+      });
+    }
+
+    if (btnLoad && presetSel) {
+      btnLoad.addEventListener('click', async () => {
+        const path = presetSel.value;
+        if (!path) return showToast('먼저 내장 프리셋을 선택해 주세요');
+        const myGen = ++previewReqGen;
+        const targetKidId = kidSel.value;
+        activePreviewToken = null;
+        previewBox.innerHTML = `<div class="s90-notice" style="background:#F8FAFC;border-color:#CBD5E1;color:#475569;">프리셋 미리보기를 불러오는 중...</div>`;
+        try {
+          const r = await fetch(path, { cache: 'no-cache' });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          const data = await r.json();
+          if (myGen !== previewReqGen || kidSel.value !== targetKidId || presetSel.value !== path) return;
+          renderPresetPreview(data, path, myGen);
+        } catch (err) {
+          if (myGen !== previewReqGen) return;
+          showToast('프리셋 파일을 불러오지 못했어요');
+          previewBox.innerHTML = '';
+        }
+      });
+    }
+    if (fileInput) {
+      fileInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const myGen = ++previewReqGen;
+        const targetKidId = kidSel.value;
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (myGen !== previewReqGen || kidSel.value !== targetKidId) return;
+          try { renderPresetPreview(JSON.parse(String(reader.result || '')), '', myGen); }
+          catch (_) { showToast('올바른 JSON 파일이 아니에요'); }
+        };
+        reader.readAsText(file, 'utf-8');
+        e.target.value = '';
+      });
+    }
+  }
+
   function init() {
     S.load();
+    S.loadSeason90Catalog().catch(() => {});
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       deferredInstallPrompt = e;
@@ -3245,7 +3973,7 @@
       const next = (location.hash || '').replace(/^#\//, '');
       if (next && next !== currentRoute) { currentRoute = next; render(); }
     });
-    if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
       const hadController = !!navigator.serviceWorker.controller;
       let swReloading = false;
       navigator.serviceWorker.addEventListener('controllerchange', () => {
@@ -3312,7 +4040,8 @@
     function renderStorageHealthBanner() {
       const h = S.getStorageHealth();
       let bar = document.getElementById('tm-storage-health-bar');
-      if (h.lastSaveOk && !h.loadCorrupted && !h.loadReadFailed) {
+      const isCorruptOrTxLocked = Boolean(h.loadCorrupted || h.txRecoveryLocked);
+      if (h.lastSaveOk && !isCorruptOrTxLocked && !h.loadReadFailed) {
         if (bar) bar.remove();
         return;
       }
@@ -3322,12 +4051,30 @@
         bar.style.cssText = 'position:sticky;top:0;z-index:999;background:#FEF2F2;border-bottom:2px solid #FCA5A5;color:#991B1B;padding:10px 14px;font-size:0.84rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;';
         document.body.prepend(bar);
       }
+      const recInfo = isCorruptOrTxLocked && S.inspectCorruptedRecovery ? S.inspectCorruptedRecovery() : null;
+      const canShowUnlock = Boolean(isCorruptOrTxLocked && recInfo && recInfo.canRecoverVerifiedState && !recInfo.validJournalNeedsRetry && !recInfo.isChildOnlyDevice);
+      const canShowExport = Boolean(!h.loadReadFailed && isCorruptOrTxLocked && recInfo && recInfo.ok && recInfo.identityValid && recInfo.prefValid && !recInfo.isChildOnlyDevice);
+      let recSummary = '';
+      if (recInfo) {
+        if (!recInfo.identityValid || !recInfo.prefValid) {
+          recSummary = ' (보호자·기기 신원 확인에 실패해 잠금 해제와 백업 내보내기가 차단되었어요 — 원본 데이터는 기기 로컬 저장소에 그대로 보존됩니다)';
+        } else if (recInfo.validJournalNeedsRetry) {
+          recSummary = ' (정상 복구 저널이 남아 있어요 — [다시 읽기]로 안전하게 이어서 복구해 주세요)';
+        } else if (recInfo.isChildOnlyDevice) {
+          recSummary = ' (자녀 기기에서는 잠금 해제와 백업 내보내기가 차단돼요 — 보호자 기기에서 복구해 주세요)';
+        } else if (recInfo.canRecoverVerifiedState) {
+          recSummary = ` (원본 상태·보호자 설정·원장 ${recInfo.summary.coinLedgerCount}건 정상 확인됨${recInfo.requiresGuardianPin ? ' · 보호자 PIN 확인 필요' : ''})`;
+        } else {
+          recSummary = ' (원본 상태 일부가 손상되어 자동 잠금 해제가 차단됨 — 보호자 인증 후 백업을 저장해 주세요)';
+        }
+      }
       bar.innerHTML = `
-        <div style="font-weight:700;">⚠️ ${esc(h.lastError || '저장 오류가 발생했습니다. 변경 사항이 기기에 저장되지 않았을 수 있어요.')}</div>
+        <div style="font-weight:700;">⚠️ ${esc(h.lastError || '저장 오류가 발생했습니다. 변경 사항이 기기에 저장되지 않았을 수 있어요.')}${esc(recSummary)}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          ${(h.loadReadFailed || h.loadCorrupted) ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-reload" style="background:#fff;border-color:#FCA5A5;color:#991B1B;">다시 읽기</button>` : ''}
-          ${!h.loadCorrupted && !h.loadReadFailed ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-retry" style="background:#fff;border-color:#FCA5A5;color:#991B1B;">다시 저장</button>` : ''}
-          ${!h.loadReadFailed ? `<button type="button" class="btn btn-sm btn-primary" id="btn-storage-export" style="background:#DC2626;border-color:#DC2626;">백업 내보내기</button>` : ''}
+          ${(h.loadReadFailed || isCorruptOrTxLocked) ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-reload" style="background:#fff;border-color:#FCA5A5;color:#991B1B;">다시 읽기</button>` : ''}
+          ${!isCorruptOrTxLocked && !h.loadReadFailed ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-retry" style="background:#fff;border-color:#FCA5A5;color:#991B1B;">다시 저장</button>` : ''}
+          ${canShowExport ? `<button type="button" class="btn btn-sm btn-primary" id="btn-storage-export" style="background:#DC2626;border-color:#DC2626;">1) 원본 백업 내보내기</button>` : ''}
+          ${canShowUnlock ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-unlock" style="background:#fff;border-color:#DC2626;color:#991B1B;font-weight:700;">${recInfo.requiresGuardianPin ? '2) 보호자 PIN 확인 후 복구' : '2) 검증된 상태 복구 및 잠금 해제'}</button>` : ''}
         </div>
       `;
       const reloadBtn = document.getElementById('btn-storage-reload');
@@ -3352,10 +4099,99 @@
       const expBtn = document.getElementById('btn-storage-export');
       if (expBtn) {
         expBtn.addEventListener('click', () => {
-          const raw = S.exportRawCorruptedBackup();
-          const content = raw || JSON.stringify(S.getState(), null, 2);
-          downloadTextFile(`today_mission_recovery_backup_${S.formatDateLocal(new Date())}.json`, content, 'application/json');
-          showToast('복구용 백업 파일을 저장했어요');
+          const info = S.inspectCorruptedRecovery ? S.inspectCorruptedRecovery() : null;
+          if (!info || !info.ok || !info.identityValid || !info.prefValid) {
+            showToast('보호자·기기 신원 확인에 실패해 백업 내보내기가 차단되었어요. 로컬 원본은 그대로 보존됩니다.');
+            return;
+          }
+          if (info.isChildOnlyDevice) {
+            showToast('자녀 전용 기기에서는 원본 복구 백업을 내보낼 수 없어요.');
+            return;
+          }
+          let pinVal = '';
+          if (info.requiresGuardianPin) {
+            if (info.pinLockRemainingSec > 0) {
+              showToast(`보호자 PIN 시도 제한 중입니다 (${info.pinLockRemainingSec}초 후 재시도).`);
+              return;
+            }
+            pinVal = (window.prompt('원본 복구 백업을 내보내려면 보호자 PIN 4자리를 입력해 주세요.') || '').trim();
+            if (!pinVal) return;
+          }
+          const raw = S.exportRawCorruptedBackup(pinVal ? { pin: pinVal } : undefined);
+          if (!raw) {
+            showToast('보호자 PIN이 일치하지 않거나 현재 상태에서는 백업을 내보낼 수 없어요.');
+            return;
+          }
+          downloadTextFile(`today_mission_recovery_backup_${S.formatDateLocal(new Date())}.json`, raw, 'application/json');
+          let excluded = false;
+          try { excluded = Boolean(JSON.parse(raw).txJournalExcluded); } catch (_) {}
+          showToast(excluded
+            ? '복구용 백업을 저장했어요 (비밀값 마스킹됨 · 파싱 불가 손상 저널 원문은 로컬에만 보존되고 내보내기에서 제외됨)'
+            : '복구용 백업 파일을 저장했어요 (중첩 비밀값 포함 모두 마스킹됨)');
+        });
+      }
+      const unlockBtn = document.getElementById('btn-storage-unlock');
+      if (unlockBtn) {
+        unlockBtn.addEventListener('click', () => {
+          const info = S.inspectCorruptedRecovery ? S.inspectCorruptedRecovery() : null;
+          if (!info || !info.canRecoverVerifiedState || info.validJournalNeedsRetry || info.isChildOnlyDevice) {
+            showToast('현재 상태에서는 직접 잠금 해제를 진행할 수 없어요. [다시 읽기] 또는 원본 백업을 이용해 주세요.');
+            return;
+          }
+          if (info.requiresGuardianPin) {
+            let modal = document.getElementById('tm-recovery-pin-modal');
+            if (modal) modal.remove();
+            modal = document.createElement('div');
+            modal.id = 'tm-recovery-pin-modal';
+            modal.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,0.62);display:flex;align-items:center;justify-content:center;padding:16px;';
+            modal.innerHTML = `
+              <div style="background:#fff;border-radius:16px;max-width:360px;width:100%;padding:20px;box-shadow:0 20px 40px rgba(0,0,0,0.25);color:#1E293B;">
+                <div style="font-size:1.05rem;font-weight:800;margin-bottom:6px;">🔐 보호자 PIN 확인</div>
+                <div style="font-size:0.84rem;color:#475569;line-height:1.45;margin-bottom:12px;">
+                  손상된 복구 저널만 정리하고 원본 상태(가정 ${info.summary.homes}개 · 자녀 ${info.summary.kids}명 · 원장 ${info.summary.coinLedgerCount}건)를 그대로 복구합니다.${info.backupExported ? '' : '<br><strong style="color:#B91C1C;">먼저 [1) 원본 백업 내보내기]를 권장해요.</strong>'}
+                </div>
+                <input id="tm-recovery-pin-input" type="password" inputmode="numeric" autocomplete="off" placeholder="보호자 PIN 입력" style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #CBD5E1;border-radius:10px;font-size:1rem;margin-bottom:8px;" />
+                <div id="tm-recovery-pin-err" style="font-size:0.8rem;color:#DC2626;min-height:18px;margin-bottom:10px;"></div>
+                <div style="display:flex;gap:8px;justify-content:flex-end;">
+                  <button type="button" class="btn btn-sm btn-outline" id="tm-recovery-pin-cancel">취소</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="tm-recovery-pin-submit" style="background:#DC2626;border-color:#DC2626;">PIN 확인 후 복구</button>
+                </div>
+              </div>`;
+            document.body.appendChild(modal);
+            const inp = document.getElementById('tm-recovery-pin-input');
+            const errEl = document.getElementById('tm-recovery-pin-err');
+            if (inp) inp.focus();
+            document.getElementById('tm-recovery-pin-cancel').addEventListener('click', () => modal.remove());
+            document.getElementById('tm-recovery-pin-submit').addEventListener('click', () => {
+              const pinVal = inp ? inp.value.trim() : '';
+              if (!pinVal) { if (errEl) errEl.textContent = '보호자 PIN을 입력해 주세요.'; return; }
+              const ok = S.clearCorruptedLock({ pin: pinVal });
+              if (ok) {
+                modal.remove();
+                renderStorageHealthBanner();
+                showToast(`보호자 설정과 원장(${info.summary.coinLedgerCount}건)을 보존한 채 안전하게 복구했어요!`);
+                render();
+              } else {
+                if (errEl) errEl.textContent = '보호자 PIN이 일치하지 않거나 복구에 실패했어요.';
+              }
+            });
+            return;
+          }
+          if (!info.backupExported) {
+            const proceedWithout = window.confirm('아직 원본 백업을 내보내지 않았습니다. 먼저 [1) 원본 백업 내보내기]를 권장합니다.\n그래도 검증된 원본 상태(보호자 설정·원장 보존)로 복구를 진행할까요?');
+            if (!proceedWithout) return;
+          } else {
+            const okConfirm = window.confirm(`원본 백업 확인 완료. 손상된 복구 저널만 정리하고 검증된 원본 상태(가정 ${info.summary.homes}개 · 자녀 ${info.summary.kids}명 · 원장 ${info.summary.coinLedgerCount}건)를 그대로 복구할까요?`);
+            if (!okConfirm) return;
+          }
+          const ok = S.clearCorruptedLock();
+          renderStorageHealthBanner();
+          if (ok) {
+            showToast(`보호자 설정과 원장(${info.summary.coinLedgerCount}건)을 보존한 채 안전하게 복구했어요!`);
+            render();
+          } else {
+            showToast('원본 검증 또는 잠금 해제에 실패했어요. 원본 백업을 먼저 저장해 주세요.');
+          }
         });
       }
     }
