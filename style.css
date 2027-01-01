@@ -201,6 +201,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   border-radius: var(--radius-lg);
   padding: 20px;
   box-shadow: var(--shadow-sm);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .btn {
@@ -530,8 +532,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   margin-bottom: 10px;
+  min-width: 0;
 }
 
 .gauge-title {
@@ -841,8 +845,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .parent-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
+}
+.parent-grid > * {
+  min-width: 0;
 }
 
 details.sibling-fold {
@@ -876,9 +883,11 @@ details.sibling-fold[open] summary::after {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding: 12px 0;
   border-top: 1px solid var(--line);
+  min-width: 0;
 }
 
 .sibling-row:first-of-type {
@@ -900,6 +909,8 @@ details.sibling-fold[open] summary::after {
 
 .input, .select, .textarea {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 48px;
   padding: 10px 14px;
   border-radius: var(--radius-sm);
@@ -914,20 +925,32 @@ details.sibling-fold[open] summary::after {
 
 .row-inline {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+.row-inline > * {
+  min-width: 0;
 }
 
 .mission-edit-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 12px;
   border-radius: var(--radius-sm);
   background: var(--bg);
   border: 1px solid var(--line);
   margin-bottom: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.mission-edit-item > :first-child {
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .mission-edit-item.inactive {
@@ -1710,4 +1733,48 @@ details.sibling-fold[open] summary::after {
 }
 .week-stamp.done .week-stamp-dot {
   color: #f59e0b;
+}
+
+@media (max-width: 380px) {
+  .panel {
+    padding: 14px;
+  }
+  .kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px;
+  }
+  .kpi-box {
+    padding: 10px 8px;
+    min-width: 0;
+  }
+  .kpi-val {
+    font-size: 1.2rem;
+  }
+  .row-inline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .row-inline .select,
+  .row-inline .input,
+  .row-inline .btn {
+    max-width: 100% !important;
+    width: 100%;
+  }
+  .mission-edit-item {
+    padding: 10px;
+  }
+  .mission-edit-item > :last-child {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .gauge-title {
+    font-size: 0.9rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .gauge-num {
+    font-size: 1rem;
+  }
+  details.sibling-fold {
+    padding: 12px;
+  }
 }

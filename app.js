@@ -695,7 +695,7 @@
     openModal(`
       <div style="text-align:left;">
         <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 기기 연결 코드 불러오기</h2>
-        <p class="muted" style="margin:0 0 12px;">다른 기기의 <strong>S1 우리 집 설정</strong>에서 복사한 연결 코드(<code>TM2-...</code>)를 붙여넣으면 3초 만에 우리 집 설정이 옮겨져요.</p>
+        <p class="muted" style="margin:0 0 12px;">부모 기기의 <strong>S1 우리 집 설정</strong>에서 복사한 <strong>자녀 전용 기기 연결 코드</strong>(<code>TM2-...</code>)를 붙여넣으면 이 기기가 자녀 전용으로 연결돼요. (보호자 PIN·복구 정보는 포함되지 않으며, 부모 관리는 원 보호자 기기에서 진행합니다)</p>
         <div class="field"><label>연결 코드</label><textarea class="textarea" id="pair-code-input" placeholder="TM2-... 코드를 여기에 붙여넣으세요"></textarea></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
           <button type="button" class="btn btn-outline" id="pair-cancel">취소</button>
@@ -1652,8 +1652,8 @@
           <div class="modal-emoji" style="text-align:center;">🛡️</div>
           <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">보호자 인증 정보가 필요해요</h2>
           <p class="muted" style="margin:0 0 14px;font-size:0.88rem;line-height:1.5;">
-            이 기기에는 <strong>${esc(home.name)}</strong>의 부모 PIN 정보가 연결되어 있지 않아 임의로 새 PIN을 만들 수 없어요.<br/>
-            부모 기기에서 최신 <strong>기기 연결 코드</strong>를 다시 복사해 연결하거나, 부모 기기에서 직접 관리해 주세요.
+            이 기기에는 <strong>${esc(home.name)}</strong>의 보호자 PIN·복구 정보가 포함되어 있지 않아 임의로 새 PIN을 만들 수 없어요.<br/>
+            자녀 전용 기기 연결 코드로는 부모 인증이 복원되지 않으므로, 미션 승인·설정 변경은 <strong>원 보호자 기기</strong>에서 직접 관리해 주세요.
           </p>
           <button type="button" class="btn btn-primary btn-full" id="btn-pin-blocked-close">확인</button>
         </div>
@@ -1948,6 +1948,7 @@
           <h3 style="margin:0;font-size:1.02rem;color:#92400E;">🔔 부모 확인 대기 미션 (${pendingReviews.length}건)</h3>
           <span class="badge warn">실제 집중 시간 검토</span>
         </div>
+        ${S.getHiddenKidIds(home.id).length ? `<p class="muted" style="margin:0 0 8px;font-size:0.78rem;color:#92400E;">※ 이 기기에서 숨긴 자녀의 확인 대기 미션도 승인 누락 방지 및 가족 집계 보존을 위해 함께 표시됩니다.</p>` : ''}
         ${pendingReviews.map((c) => {
           const ck = S.getKid(c.kid_id);
           const targetSec = Math.max(60, (Number(c.minutes) || 15) * 60);
@@ -2381,7 +2382,7 @@
           <div style="font-weight:800;">${esc(m.title)}</div>
           <div class="muted">${m.minutes}분 · 코인 ${m.coin} · ${esc(formatDaysKorean(m.days))}</div>
         </div>
-        <div style="display:flex;gap:5px;flex-shrink:0;">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;max-width:100%;">
           <button type="button" class="btn btn-outline btn-sm" data-edit-m="${esc(m.id)}">수정</button>
           <button type="button" class="btn btn-outline btn-sm" data-toggle-m="${esc(m.id)}">${m.active ? '끄기' : '켜기'}</button>
           <button type="button" class="btn btn-outline btn-sm" data-del-m="${esc(m.id)}" style="color:var(--danger);">삭제</button>
@@ -3024,9 +3025,9 @@
             <button type="button" class="btn btn-primary" id="btn-s1-sync">지금 동기화</button>
           </div>
           <div class="divider"></div>
-          <h3 style="margin:0 0 6px;font-size:1rem;">새 패드·폰 간편 연결</h3>
-          <p class="muted" style="margin:0 0 10px;">긴 시트 주소를 손으로 치지 않고, 코드 한 번 복사로 다른 기기에 똑같이 세팅해요. (평문 PIN·보호자 복구 코드는 포함되지 않으며, 연결된 자녀 기기에서는 동기화 코드로 PIN을 재설정할 수 없습니다)</p>
-          <button type="button" class="btn btn-soft btn-full" id="btn-copy-pair">🔗 기기 연결 코드 복사</button>
+          <h3 style="margin:0 0 6px;font-size:1rem;">새 자녀 기기 연결 (자녀 전용)</h3>
+          <p class="muted" style="margin:0 0 10px;">긴 시트 주소를 손으로 치지 않고, 코드 한 번 복사로 <strong>자녀 전용 기기</strong>를 연결해요. (보호자 PIN·복구 정보는 포함되지 않으며, 자녀 기기에서는 부모 설정이나 PIN 재설정이 불가합니다)</p>
+          <button type="button" class="btn btn-soft btn-full" id="btn-copy-pair">🔗 자녀 전용 기기 연결 코드 복사</button>
         </div>
 
         <div class="panel">
@@ -3063,7 +3064,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.5</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.7</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -3083,8 +3084,8 @@
         copyTextSafe(code).then(() => showToast('연결 코드를 복사했어요! 새 기기에서 붙여넣으세요'));
         openModal(`
           <div style="text-align:left;">
-            <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 ${esc(home.name)} 기기 연결 코드</h2>
-            <p class="muted" style="margin:0 0 10px;">새 기기에서 앱을 열고 <strong>연결 코드 불러오기</strong>에 아래 코드를 붙여넣으세요.</p>
+            <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 ${esc(home.name)} 자녀 전용 기기 연결 코드</h2>
+            <p class="muted" style="margin:0 0 10px;">새 자녀 기기에서 앱을 열고 <strong>연결 코드 불러오기</strong>에 아래 코드를 붙여넣으세요. (보호자 PIN·복구 정보는 포함되지 않으며, 부모 관리는 원 보호자 기기에서 진행합니다)</p>
             <textarea class="textarea" readonly id="pair-out-text" style="font-size:0.75rem;">${esc(code)}</textarea>
             <div class="spacer"></div>
             <button type="button" class="btn btn-primary btn-full" id="pair-out-close">확인</button>
