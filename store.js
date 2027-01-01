@@ -113,6 +113,87 @@
   function isSunday(dateObj) { return (dateObj instanceof Date ? dateObj : new Date(dateObj)).getDay() === 0; }
   function uid(prefix) { return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`; }
 
+  const PIN_GUARD_KEY = 'today_mission_pin_guard_v1';
+  const storageHealth = { loadCorrupted: false, loadReadFailed: false, corruptedKeys: [], rawBackup: '', rawBackups: { state: '', queue: '', pref: '' }, lastSaveOk: true, lastError: '' };
+
+  function emitStorageError(type, message, key) {
+    storageHealth.lastError = message || '저장소 오류가 발생했습니다.';
+    try {
+      if (typeof global.dispatchEvent === 'function' && typeof global.CustomEvent === 'function') {
+        global.dispatchEvent(new global.CustomEvent('tm:storage-error', { detail: { type, key: key || '', message: storageHealth.lastError } }));
+      }
+    } catch (_) {}
+  }
+
+  // Pure-JS synchronous SHA-256 for local PIN / recovery code hashing (works in HTTP/HTTPS/file/Node)
+  function sha256Hex(ascii) {
+    function rightRotate(v, amt) { return (v >>> amt) | (v << (32 - amt)); }
+    const mathPow = Math.pow;
+    const maxWord = mathPow(2, 32);
+    let result = '';
+    const words = [];
+    const bytes = new TextEncoder().encode(String(ascii));
+    const bitLen = bytes.length * 8;
+    const hash = [];
+    const k = [];
+    let primeCounter = 0;
+    const isComposite = {};
+    for (let candidate = 2; primeCounter < 64; candidate++) {
+      if (!isComposite[candidate]) {
+        for (let i = 0; i < 313; i += candidate) isComposite[i] = candidate;
+        hash[primeCounter] = (mathPow(candidate, 0.5) * maxWord) | 0;
+        k[primeCounter++] = (mathPow(candidate, 1 / 3) * maxWord) | 0;
+      }
+    }
+    const padded = new Uint8Array(bytes.length + 1);
+    padded.set(bytes);
+    padded[bytes.length] = 0x80;
+    const zeroLen = (56 - (padded.length % 64) + 64) % 64;
+    const full = new Uint8Array(padded.length + zeroLen + 8);
+    full.set(padded);
+    const dv = new DataView(full.buffer);
+    dv.setUint32(full.length - 8, Math.floor(bitLen / maxWord), false);
+    dv.setUint32(full.length - 4, bitLen >>> 0, false);
+    for (let i = 0; i < full.length; i += 4) words.push(dv.getUint32(i, false));
+    for (let j = 0; j < words.length;) {
+      const w = words.slice(j, j += 16);
+      const oldHash = hash.slice(0);
+      for (let i = 0; i < 64; i++) {
+        const w15 = w[i - 15], w2 = w[i - 2];
+        const a = hash[0], e = hash[4];
+        const temp1 = hash[7]
+          + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25))
+          + ((e & hash[5]) ^ ((~e) & hash[6]))
+          + k[i]
+          + (w[i] = (i < 16) ? w[i] : (
+            w[i - 16]
+            + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3))
+            + w[i - 7]
+            + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))
+          ) | 0);
+        const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22))
+          + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+        hash.unshift((temp1 + temp2) | 0);
+        hash[4] = (hash[4] + temp1) | 0;
+        hash.pop();
+      }
+      for (let i = 0; i < 8; i++) hash[i] = (hash[i] + oldHash[i]) | 0;
+    }
+    for (let i = 0; i < 8; i++) {
+      for (let j = 3; j + 1; j--) {
+        const b = (hash[i] >> (j * 8)) & 255;
+        result += ((b < 16) ? '0' : '') + b.toString(16);
+      }
+    }
+    return result;
+  }
+
+  function hashSecret(homeId, secret) {
+    const clean = String(secret || '').trim();
+    if (!clean) return '';
+    return 'sha256:' + sha256Hex(`tm_v261|${String(homeId || '')}|${clean}`);
+  }
+
   function lsGet(key, fallback) {
     try { const raw = global.localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback; }
     catch (e) { return fallback; }
@@ -191,6 +272,11 @@
       familyCode: '',
       scriptUrl: '',
       parentPin: '',
+      parentPinHash: '',
+      recoveryCodeHash: '',
+      hasParentPin: false,
+      pinSetupAllowed: false,
+      fromPairCode: false,
       deviceName: '우리 집 기기',
       lastSyncAt: '',
       lastSyncError: '',
@@ -209,30 +295,142 @@
   let queue = [];
   let localPref = null;
   let syncingMap = {};
+  // Track failed writes so an auth-only save cannot clear unrelated storage errors.
+  const failedWriteKeys = new Set();
 
   function load() {
-    const saved = lsGet(STORAGE_KEY, null);
-    state = saved && Array.isArray(saved.home) ? saved : createEmptyState();
+    storageHealth.loadCorrupted = false;
+    storageHealth.loadReadFailed = false;
+    storageHealth.corruptedKeys = [];
+    storageHealth.rawBackup = '';
+    storageHealth.rawBackups = { state: '', queue: '', pref: '' };
+    storageHealth.lastSaveOk = true;
+    storageHealth.lastError = '';
+    failedWriteKeys.clear();
+
+    let rawStateStr = null;
+    try { rawStateStr = global.localStorage.getItem(STORAGE_KEY); }
+    catch (e) {
+      storageHealth.loadReadFailed = true;
+      storageHealth.lastSaveOk = false;
+      emitStorageError('read', '기기 저장소를 읽지 못해 원본 보호 잠금 상태로 전환했습니다. 자동 저장을 중단했으니 다시 읽기를 시도해 주세요.', STORAGE_KEY);
+    }
+
+    let saved = null;
+    if (!storageHealth.loadReadFailed && rawStateStr !== null && rawStateStr !== '') {
+      storageHealth.rawBackups.state = rawStateStr;
+      try {
+        const parsed = JSON.parse(rawStateStr);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.home)) saved = parsed;
+        else {
+          storageHealth.loadCorrupted = true;
+          storageHealth.corruptedKeys.push(STORAGE_KEY);
+          storageHealth.rawBackup = rawStateStr;
+          storageHealth.lastSaveOk = false;
+          emitStorageError('corrupted', '저장된 데이터 형식이 손상되어 원본을 보존했습니다. 백업 내보내기 후 복구해 주세요.', STORAGE_KEY);
+        }
+      } catch (e) {
+        storageHealth.loadCorrupted = true;
+        storageHealth.corruptedKeys.push(STORAGE_KEY);
+        storageHealth.rawBackup = rawStateStr;
+        storageHealth.lastSaveOk = false;
+        emitStorageError('corrupted', '저장된 데이터가 손상되어 원본을 보존했습니다. 백업 내보내기 후 복구해 주세요.', STORAGE_KEY);
+      }
+    }
+
+    state = saved ? saved : createEmptyState();
     ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'].forEach((t) => {
       if (!Array.isArray(state[t])) state[t] = [];
     });
-    queue = lsGet(QUEUE_KEY, []);
 
-    const rawPref = lsGet(LOCAL_PREF_KEY, null);
+    let rawQueueStr = null;
+    try { rawQueueStr = global.localStorage.getItem(QUEUE_KEY); }
+    catch (e) {
+      storageHealth.loadReadFailed = true;
+      storageHealth.lastSaveOk = false;
+      emitStorageError('read', '동기화 대기열을 읽지 못해 원본 보호 잠금 상태로 전환했습니다. 다시 읽기를 시도해 주세요.', QUEUE_KEY);
+    }
+    if (!storageHealth.loadReadFailed && rawQueueStr !== null && rawQueueStr !== '') {
+      storageHealth.rawBackups.queue = rawQueueStr;
+      try {
+        const parsedQ = JSON.parse(rawQueueStr);
+        if (Array.isArray(parsedQ)) {
+          queue = parsedQ;
+        } else {
+          queue = [];
+          storageHealth.loadCorrupted = true;
+          storageHealth.corruptedKeys.push(QUEUE_KEY);
+          if (!storageHealth.rawBackup) storageHealth.rawBackup = rawQueueStr;
+          storageHealth.lastSaveOk = false;
+          emitStorageError('corrupted', '동기화 대기열 형식이 손상되어 원본 보호 잠금 상태로 전환했습니다. 백업 내보내기 후 복구해 주세요.', QUEUE_KEY);
+        }
+      } catch (e) {
+        queue = [];
+        storageHealth.loadCorrupted = true;
+        storageHealth.corruptedKeys.push(QUEUE_KEY);
+        if (!storageHealth.rawBackup) storageHealth.rawBackup = rawQueueStr;
+        storageHealth.lastSaveOk = false;
+        emitStorageError('corrupted', '동기화 대기열 데이터가 손상되어 원본 보호 잠금 상태로 전환했습니다. 백업 내보내기 후 복구해 주세요.', QUEUE_KEY);
+      }
+    } else {
+      queue = [];
+    }
+
+    let rawPrefStr = null;
+    try { rawPrefStr = global.localStorage.getItem(LOCAL_PREF_KEY); }
+    catch (e) {
+      storageHealth.loadReadFailed = true;
+      storageHealth.lastSaveOk = false;
+      emitStorageError('read', '기기 설정을 읽지 못해 원본 보호 잠금 상태로 전환했습니다. 다시 읽기를 시도해 주세요.', LOCAL_PREF_KEY);
+    }
+    let rawPref = null;
+    if (!storageHealth.loadReadFailed && rawPrefStr !== null && rawPrefStr !== '') {
+      storageHealth.rawBackups.pref = rawPrefStr;
+      try {
+        const parsedPref = JSON.parse(rawPrefStr);
+        const validObj = parsedPref && typeof parsedPref === 'object' && !Array.isArray(parsedPref);
+        const validHomes = validObj && (parsedPref.homes === undefined || (parsedPref.homes !== null && typeof parsedPref.homes === 'object' && !Array.isArray(parsedPref.homes)));
+        if (validObj && validHomes) {
+          rawPref = parsedPref;
+        } else {
+          storageHealth.loadCorrupted = true;
+          storageHealth.corruptedKeys.push(LOCAL_PREF_KEY);
+          if (!storageHealth.rawBackup) storageHealth.rawBackup = rawPrefStr;
+          storageHealth.lastSaveOk = false;
+          emitStorageError('corrupted', '기기 설정 형식이 손상되어 원본 보호 잠금 상태로 전환했습니다. 백업 내보내기 후 복구해 주세요.', LOCAL_PREF_KEY);
+        }
+      } catch (e) {
+        storageHealth.loadCorrupted = true;
+        storageHealth.corruptedKeys.push(LOCAL_PREF_KEY);
+        if (!storageHealth.rawBackup) storageHealth.rawBackup = rawPrefStr;
+        storageHealth.lastSaveOk = false;
+        emitStorageError('corrupted', '기기 설정 데이터가 손상되어 원본 보호 잠금 상태로 전환했습니다. 백업 내보내기 후 복구해 주세요.', LOCAL_PREF_KEY);
+      }
+    }
     localPref = createDefaultLocalPref();
     if (rawPref) {
       localPref.lockedHomeId = rawPref.lockedHomeId || '';
       localPref.lastKidId = rawPref.lastKidId || '';
       if (rawPref.homes && typeof rawPref.homes === 'object') {
         Object.keys(rawPref.homes).forEach((hid) => {
-          localPref.homes[hid] = Object.assign(createDefaultHomePref(), rawPref.homes[hid]);
+          const mergedHp = Object.assign(createDefaultHomePref(), rawPref.homes[hid]);
+          // Migrate legacy plaintext parentPin to parentPinHash without losing access
+          if (mergedHp.parentPin && !mergedHp.parentPinHash) {
+            mergedHp.parentPinHash = hashSecret(hid, mergedHp.parentPin);
+            mergedHp.hasParentPin = true;
+            mergedHp.parentPin = '';
+          }
+          if (mergedHp.parentPinHash) mergedHp.hasParentPin = true;
+          localPref.homes[hid] = mergedHp;
         });
       }
     }
 
-    state.home.forEach((h) => ensureCurrentWeek(h.id));
-    saveLocalOnly();
-    healNegativeCoinBalances();
+    if (!storageHealth.loadCorrupted && !storageHealth.loadReadFailed) {
+      state.home.forEach((h) => ensureCurrentWeek(h.id));
+      saveLocalOnly();
+      healNegativeCoinBalances();
+    }
     return state;
   }
 
@@ -241,14 +439,320 @@
     ['home', 'kid', 'mission', 'reward', 'week'].forEach((t) => {
       mergeRecords(t, demo[t], null);
     });
+    demo.home.forEach((h) => {
+      const hp = getHomePref(h.id);
+      if (!hasParentPin(h.id) && !hp.fromPairCode) hp.pinSetupAllowed = true;
+    });
     saveLocalOnly();
     return state.home;
   }
 
+  function isStorageWriteLocked() {
+    return Boolean(storageHealth.loadCorrupted || storageHealth.loadReadFailed);
+  }
+
   function saveLocalOnly() {
-    lsSet(STORAGE_KEY, state);
-    lsSet(QUEUE_KEY, queue);
-    lsSet(LOCAL_PREF_KEY, localPref);
+    if (storageHealth.loadReadFailed) {
+      storageHealth.lastSaveOk = false;
+      emitStorageError('read', '저장소 읽기 오류로 원본 보호 잠금 중입니다. 상태·대기열·설정의 자동 쓰기가 차단되었으니 다시 읽기를 시도해 주세요.', STORAGE_KEY);
+      return false;
+    }
+    if (storageHealth.loadCorrupted) {
+      storageHealth.lastSaveOk = false;
+      emitStorageError('corrupted', '손상된 원본 데이터를 보호하기 위해 자동 덮어쓰기를 중단했습니다. 백업을 내보낸 뒤 복구해 주세요.', STORAGE_KEY);
+      return false;
+    }
+    const ok1 = lsSet(STORAGE_KEY, state);
+    const ok2 = lsSet(QUEUE_KEY, queue);
+    const ok3 = lsSet(LOCAL_PREF_KEY, localPref);
+    const allOk = ok1 && ok2 && ok3;
+    failedWriteKeys.clear();
+    if (!ok1) failedWriteKeys.add(STORAGE_KEY);
+    if (!ok2) failedWriteKeys.add(QUEUE_KEY);
+    if (!ok3) failedWriteKeys.add(LOCAL_PREF_KEY);
+    storageHealth.lastSaveOk = allOk;
+    if (!allOk) {
+      emitStorageError('quota', '기기 저장 공간이 부족하거나 저장이 차단되어 변경 사항이 저장되지 않았습니다.', !ok1 ? STORAGE_KEY : (!ok2 ? QUEUE_KEY : LOCAL_PREF_KEY));
+    } else {
+      storageHealth.lastError = '';
+    }
+    return allOk;
+  }
+
+  // PIN and recovery fields live entirely in LOCAL_PREF_KEY. Commit them with
+  // one atomic Storage.setItem instead of rewriting learning records or queue.
+  // A successful preference write does not resolve earlier state/queue failures.
+  function saveAuthPref() {
+    if (isStorageWriteLocked()) return false;
+    const ok = lsSet(LOCAL_PREF_KEY, localPref);
+    if (!ok) {
+      failedWriteKeys.add(LOCAL_PREF_KEY);
+      storageHealth.lastSaveOk = false;
+      emitStorageError('quota', '기기 저장 공간이 부족하거나 저장이 차단되어 변경 사항이 저장되지 않았습니다.', LOCAL_PREF_KEY);
+      return false;
+    }
+    failedWriteKeys.delete(LOCAL_PREF_KEY);
+    storageHealth.lastSaveOk = failedWriteKeys.size === 0;
+    if (storageHealth.lastSaveOk) storageHealth.lastError = '';
+    return true;
+  }
+
+  function getStorageHealth() {
+    return {
+      loadCorrupted: storageHealth.loadCorrupted,
+      loadReadFailed: storageHealth.loadReadFailed,
+      writeLocked: isStorageWriteLocked(),
+      corruptedKeys: storageHealth.corruptedKeys.slice(),
+      hasRawBackup: Boolean(storageHealth.rawBackup || storageHealth.rawBackups.state || storageHealth.rawBackups.queue || storageHealth.rawBackups.pref),
+      lastSaveOk: storageHealth.lastSaveOk,
+      lastError: storageHealth.lastError
+    };
+  }
+
+  function retryLoadLocal() {
+    load();
+    return !storageHealth.loadReadFailed && !storageHealth.loadCorrupted;
+  }
+
+  function retrySaveLocal() {
+    if (isStorageWriteLocked()) return false;
+    return saveLocalOnly();
+  }
+
+  function exportRawCorruptedBackup() {
+    if (storageHealth.corruptedKeys.length === 1 && storageHealth.corruptedKeys[0] === STORAGE_KEY) {
+      return storageHealth.rawBackups.state || storageHealth.rawBackup || '';
+    }
+    if (storageHealth.corruptedKeys.length > 0) {
+      return JSON.stringify({
+        exported_at: new Date().toISOString(),
+        corruptedKeys: storageHealth.corruptedKeys.slice(),
+        raw: Object.assign({}, storageHealth.rawBackups)
+      }, null, 2);
+    }
+    return storageHealth.rawBackup || '';
+  }
+
+  function clearCorruptedLock() {
+    storageHealth.loadCorrupted = false;
+    storageHealth.corruptedKeys = [];
+    storageHealth.rawBackup = '';
+    storageHealth.rawBackups = { state: '', queue: '', pref: '' };
+    return saveLocalOnly();
+  }
+
+  // ---- Persistent PIN Auth & Rate-Limit Helpers (survives reload / new tab) ----
+  function getPinGuardMap() {
+    return lsGet(PIN_GUARD_KEY, {}) || {};
+  }
+  function savePinGuardMap(map) {
+    lsSet(PIN_GUARD_KEY, map);
+  }
+  function getPinLockRemainingSec(homeId) {
+    const key = String(homeId || 'global');
+    const map = getPinGuardMap();
+    const rec = map[key] || {};
+    const until = Number(rec.lockUntil) || 0;
+    if (Date.now() < until) return Math.ceil((until - Date.now()) / 1000);
+    return 0;
+  }
+  function recordPinFailure(homeId) {
+    const key = String(homeId || 'global');
+    const map = getPinGuardMap();
+    const rec = map[key] || { fails: 0, lockUntil: 0, lockCount: 0 };
+    rec.fails = (Number(rec.fails) || 0) + 1;
+    let lockedSec = 0;
+    if (rec.fails >= 5) {
+      rec.lockCount = (Number(rec.lockCount) || 0) + 1;
+      lockedSec = Math.min(300, 30 * Math.pow(2, Math.min(3, rec.lockCount - 1)));
+      rec.lockUntil = Date.now() + lockedSec * 1000;
+      rec.fails = 0;
+    }
+    map[key] = rec;
+    savePinGuardMap(map);
+    return { fails: rec.fails, lockedSec };
+  }
+  function resetPinFailures(homeId) {
+    const key = String(homeId || 'global');
+    const map = getPinGuardMap();
+    if (map[key]) {
+      map[key] = { fails: 0, lockUntil: 0, lockCount: 0 };
+      savePinGuardMap(map);
+    }
+  }
+  function hasParentPin(homeId) {
+    const hp = getHomePref(homeId);
+    return Boolean(hp && (hp.parentPinHash || hp.parentPin));
+  }
+  function canSetupParentPin(homeId) {
+    if (isStorageWriteLocked()) return false;
+    const hp = getHomePref(homeId);
+    if (!hp || hasParentPin(homeId)) return false;
+    // Paired or synced child devices must NEVER allow setting an arbitrary PIN
+    if (hp.fromPairCode || hp.hasParentPin || (hp.scriptUrl && hp.scriptUrl.trim())) return false;
+    return Boolean(hp.pinSetupAllowed);
+  }
+  function setParentPin(homeId, pin) {
+    if (isStorageWriteLocked()) return false;
+    const clean = String(pin || '').trim();
+    if (!/^\d{4}$/.test(clean)) return false;
+    const hp = getHomePref(homeId);
+    const prev = {
+      parentPinHash: hp.parentPinHash,
+      parentPin: hp.parentPin,
+      hasParentPin: hp.hasParentPin,
+      pinSetupAllowed: hp.pinSetupAllowed
+    };
+    hp.parentPinHash = hashSecret(homeId, clean);
+    hp.parentPin = '';
+    hp.hasParentPin = true;
+    hp.pinSetupAllowed = false;
+    const savedOk = saveAuthPref();
+    if (!savedOk) {
+      hp.parentPinHash = prev.parentPinHash;
+      hp.parentPin = prev.parentPin;
+      hp.hasParentPin = prev.hasParentPin;
+      hp.pinSetupAllowed = prev.pinSetupAllowed;
+      return false;
+    }
+    resetPinFailures(homeId);
+    return true;
+  }
+  function verifyParentPin(homeId, enteredPin) {
+    const clean = String(enteredPin || '').trim();
+    if (!clean) return false;
+    const hp = getHomePref(homeId);
+    if (!hp) return false;
+    if (hp.parentPinHash) {
+      return hp.parentPinHash === hashSecret(homeId, clean);
+    }
+    if (hp.parentPin) {
+      if (String(hp.parentPin) === clean) {
+        hp.parentPinHash = hashSecret(homeId, clean);
+        hp.parentPin = '';
+        hp.hasParentPin = true;
+        saveLocalOnly();
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  function setRecoveryCode(homeId, code) {
+    if (isStorageWriteLocked()) return false;
+    const hp = getHomePref(homeId);
+    if (!hp || hp.fromPairCode) return false;
+    const prevHash = hp.recoveryCodeHash;
+    const clean = String(code || '').trim();
+    hp.recoveryCodeHash = clean ? hashSecret(homeId, clean) : '';
+    const savedOk = saveAuthPref();
+    if (!savedOk) {
+      hp.recoveryCodeHash = prevHash;
+      return false;
+    }
+    return true;
+  }
+  function hasRecoveryMethod(homeId) {
+    if (isStorageWriteLocked()) return { type: 'none', reason: 'storage_locked' };
+    const hp = getHomePref(homeId);
+    if (!hp) return { type: 'none', reason: 'missing_home' };
+    // Child/paired devices MUST NEVER recover or reset parent PIN using sync/pairing secrets
+    if (hp.fromPairCode) return { type: 'none', reason: 'paired_device' };
+    // Guardian recovery is strictly separated from familyCode (sync secret)
+    if (hp.recoveryCodeHash) return { type: 'recovery_code' };
+    return { type: 'none', reason: 'no_recovery_code' };
+  }
+  function verifyRecoveryCode(homeId, input) {
+    if (isStorageWriteLocked()) return false;
+    const clean = String(input || '').trim();
+    if (!clean) return false;
+    const hp = getHomePref(homeId);
+    if (!hp || hp.fromPairCode) return false;
+    if (hp.recoveryCodeHash) return hp.recoveryCodeHash === hashSecret(homeId, clean);
+    return false;
+  }
+  function needsLegacyPinMigration(homeId) {
+    // NEVER treat fallback default prefs under storage read/corrupt lock as a real PIN-less legacy home
+    if (isStorageWriteLocked()) return false;
+    const home = getHome(homeId);
+    if (!home) return false;
+    const hp = getHomePref(homeId);
+    if (!hp || hasParentPin(homeId)) return false;
+    // Paired or synced devices are NEVER eligible for legacy local migration
+    if (hp.fromPairCode || hp.hasParentPin) return false;
+    if (hp.scriptUrl && hp.scriptUrl.trim()) return false;
+    if (hp.familyCode && hp.familyCode.trim()) return false;
+    if (hp.pinSetupAllowed) return false;
+    return true;
+  }
+  function migrateLegacyLocalHomePin(homeId, opts) {
+    if (isStorageWriteLocked()) {
+      return { ok: false, reason: 'storage_locked', message: '저장소 보호 잠금 상태에서는 PIN 전환을 진행할 수 없어요. 먼저 백업 또는 다시 읽기를 진행해 주세요.' };
+    }
+    if (!needsLegacyPinMigration(homeId)) {
+      return { ok: false, reason: 'not_eligible', message: '기존 로컬 PIN 미설정 가정이 아니어서 마이그레이션할 수 없어요.' };
+    }
+    const remSec = getPinLockRemainingSec(homeId);
+    if (remSec > 0) {
+      return { ok: false, reason: 'locked', lockedSec: remSec, message: `잠시 후 다시 시도해 주세요 (${remSec}초 남음)` };
+    }
+    const home = getHome(homeId);
+    const confirmed = Boolean(opts && opts.confirmed);
+    const homeNameConfirm = String((opts && opts.homeNameConfirm) || '').trim();
+    const newPin = String((opts && opts.newPin) || '').trim();
+    const recoveryCode = String((opts && opts.recoveryCode) || '').trim();
+
+    if (!confirmed) {
+      return { ok: false, reason: 'not_confirmed', message: '보호자 본인 기기 확인에 체크해 주세요.' };
+    }
+    if (!homeNameConfirm || homeNameConfirm !== String(home.name || '').trim()) {
+      const failRes = recordPinFailure(homeId);
+      return {
+        ok: false,
+        reason: 'home_name_mismatch',
+        fails: failRes.fails,
+        lockedSec: failRes.lockedSec,
+        message: failRes.lockedSec > 0
+          ? `확인을 5회 틀려 ${failRes.lockedSec}초 동안 잠겼어요`
+          : `가정 이름이 일치하지 않아요 (${failRes.fails}/5)`
+      };
+    }
+    if (!/^\d{4}$/.test(newPin)) {
+      return { ok: false, reason: 'invalid_pin', message: '새 부모 PIN은 숫자 4자리여야 해요.' };
+    }
+    if (recoveryCode.length < 4) {
+      return { ok: false, reason: 'invalid_recovery', message: '보호자 복구 코드는 4자 이상으로 입력해 주세요.' };
+    }
+    const hp = getHomePref(homeId);
+    const prevSnapshot = {
+      parentPinHash: hp.parentPinHash,
+      parentPin: hp.parentPin,
+      recoveryCodeHash: hp.recoveryCodeHash,
+      hasParentPin: hp.hasParentPin,
+      pinSetupAllowed: hp.pinSetupAllowed,
+      hasLegacyMigratedAt: Object.prototype.hasOwnProperty.call(hp, 'legacyPinMigratedAt'),
+      legacyPinMigratedAt: hp.legacyPinMigratedAt
+    };
+    hp.parentPinHash = hashSecret(homeId, newPin);
+    hp.parentPin = '';
+    hp.recoveryCodeHash = hashSecret(homeId, recoveryCode);
+    hp.hasParentPin = true;
+    hp.pinSetupAllowed = false;
+    hp.legacyPinMigratedAt = new Date().toISOString();
+    const savedOk = saveAuthPref();
+    if (!savedOk) {
+      // Atomic rollback: keep memory state consistent so safe retry works once storage recovers
+      hp.parentPinHash = prevSnapshot.parentPinHash;
+      hp.parentPin = prevSnapshot.parentPin;
+      hp.recoveryCodeHash = prevSnapshot.recoveryCodeHash;
+      hp.hasParentPin = prevSnapshot.hasParentPin;
+      hp.pinSetupAllowed = prevSnapshot.pinSetupAllowed;
+      if (prevSnapshot.hasLegacyMigratedAt) hp.legacyPinMigratedAt = prevSnapshot.legacyPinMigratedAt;
+      else delete hp.legacyPinMigratedAt;
+      return { ok: false, reason: 'save_failed', message: '기기 저장에 실패해 마이그레이션을 완료하지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.' };
+    }
+    resetPinFailures(homeId);
+    return { ok: true };
   }
 
   function getState() { if (!state) load(); return state; }
@@ -278,6 +782,9 @@
   function getHomeKids(homeId) { return getState().kid.filter((k) => k.home_id === homeId); }
 
   function save(changedRecords, homeId) {
+    if (isStorageWriteLocked()) {
+      return saveLocalOnly();
+    }
     if (Array.isArray(changedRecords) && changedRecords.length) {
       changedRecords.forEach((entry) => {
         if (!entry || !entry.table || !entry.row || !entry.row.id) return;
@@ -292,10 +799,11 @@
         else queue.push(queuedItem);
       });
     }
-    saveLocalOnly();
-    if (homeId && canSync(homeId)) {
+    const ok = saveLocalOnly();
+    if (ok && homeId && canSync(homeId)) {
       setTimeout(() => { sync(homeId).catch(() => {}); }, 150);
     }
+    return ok;
   }
 
   function addKidToHome(homeId, opts) {
@@ -371,8 +879,23 @@
       return { table: 'reward', row };
     });
 
-    const prefPatch = { deviceName: `${homeName} 기기` };
-    if (opts.parentPin && /^\d{4}$/.test(opts.parentPin)) prefPatch.parentPin = opts.parentPin;
+    const prefPatch = {
+      deviceName: `${homeName} 기기`,
+      parentPin: '',
+      fromPairCode: false
+    };
+    const pinStr = String(opts.parentPin || '').trim();
+    const recStr = String(opts.recoveryCode || '').trim();
+    if (/^\d{4}$/.test(pinStr)) {
+      prefPatch.parentPinHash = hashSecret(homeId, pinStr);
+      prefPatch.hasParentPin = true;
+      prefPatch.pinSetupAllowed = false;
+    } else {
+      prefPatch.parentPinHash = '';
+      prefPatch.hasParentPin = false;
+      prefPatch.pinSetupAllowed = true;
+    }
+    if (recStr) prefPatch.recoveryCodeHash = hashSecret(homeId, recStr);
     updateHomePref(homeId, prefPatch);
 
     save([{ table: 'home', row: homeRow }, { table: 'week', row: wkRow }, ...defaultRewards], homeId);
@@ -426,7 +949,8 @@
       pref: {
         familyCode: hp.familyCode || '',
         scriptUrl: hp.scriptUrl || '',
-        parentPin: hp.parentPin || '',
+        parentPinHash: hp.parentPinHash || (hp.parentPin ? hashSecret(homeId, hp.parentPin) : ''),
+        hasParentPin: Boolean(hp.parentPinHash || hp.parentPin || hp.hasParentPin),
         showCampfire: hp.showCampfire !== false
       }
     };
@@ -455,10 +979,17 @@
     if (Array.isArray(payload.buddies)) mergeRecords('buddy', payload.buddies, homeId);
 
     if (payload.pref) {
+      const importedHash = payload.pref.parentPinHash
+        || (payload.pref.parentPin ? hashSecret(homeId, payload.pref.parentPin) : '');
       updateHomePref(homeId, {
         familyCode: payload.pref.familyCode || '',
         scriptUrl: payload.pref.scriptUrl || '',
-        parentPin: payload.pref.parentPin || '',
+        parentPin: '',
+        parentPinHash: importedHash,
+        recoveryCodeHash: '',
+        hasParentPin: Boolean(importedHash || payload.pref.hasParentPin),
+        pinSetupAllowed: false,
+        fromPairCode: true,
         showCampfire: payload.pref.showCampfire !== false,
         deviceName: `${payload.home.name} 기기`
       });
@@ -522,6 +1053,22 @@
         }
         return;
       }
+      if (table === 'mission' || table === 'reward') {
+        const inDel = row.deleted === true || row.deleted === 'TRUE' || row.deleted === 'true';
+        const exDel = existing.deleted === true || existing.deleted === 'TRUE' || existing.deleted === 'true';
+        const hasInDel = Object.prototype.hasOwnProperty.call(row, 'deleted');
+        const inTs = row.updated_at ? Date.parse(row.updated_at) || 0 : 0;
+        const exTs = existing.updated_at ? Date.parse(existing.updated_at) || 0 : 0;
+        if (exDel && (!hasInDel || (!inDel && inTs <= exTs))) return;
+        if (inTs > exTs || (inTs === exTs && inDel && !exDel) || (inTs === exTs && inDel === exDel)) {
+          const nextRow = Object.assign({}, existing, row);
+          nextRow.deleted = hasInDel ? inDel : exDel;
+          if (nextRow.deleted && table === 'mission') nextRow.active = false;
+          list[idx] = nextRow;
+          merged++;
+        }
+        return;
+      }
       if ((row.updated_at || '') >= (existing.updated_at || '')) {
         list[idx] = Object.assign({}, existing, row); merged++;
       }
@@ -530,6 +1077,7 @@
   }
 
   async function sync(homeId) {
+    if (isStorageWriteLocked()) return { ok: false, skipped: true, locked: true, status: getSyncStatus(homeId) };
     if (!homeId || !canSync(homeId) || syncingMap[homeId]) return { ok: false, skipped: true, status: getSyncStatus(homeId) };
     if (typeof navigator !== 'undefined' && !navigator.onLine) return { ok: false, offline: true, status: getSyncStatus(homeId) };
 
@@ -917,14 +1465,30 @@
     return reward;
   }
 
+  function deleteMission(missionId, homeId) {
+    const mission = state.mission.find((m) => m.id === missionId && m.home_id === homeId);
+    if (!mission) return false;
+    const nowIso = new Date().toISOString();
+    mission.deleted = true;
+    mission.active = false;
+    mission.updated_at = nowIso;
+    const today = formatDateLocal(new Date());
+    for (let i = state.day_card.length - 1; i >= 0; i--) {
+      const c = state.day_card[i];
+      if (c.home_id === homeId && c.mission_id === missionId && c.date === today && c.status === 'planned') {
+        state.day_card.splice(i, 1);
+      }
+    }
+    return save([{ table: 'mission', row: mission }], homeId);
+  }
+
   function deleteReward(rewardId, homeId) {
     const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
     if (!reward) return false;
     reward.deleted = true;
     reward.status = 'deleted';
     reward.updated_at = new Date().toISOString();
-    save([{ table: 'reward', row: reward }], homeId);
-    return true;
+    return save([{ table: 'reward', row: reward }], homeId);
   }
 
   function setKidPraise(kidId, message) {
@@ -1336,6 +1900,12 @@
     setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
     parseAvatarState, saveKidAvatarState, getKidStreak, getKidWeekStamps, hasDemoHomes, hasRealHomes, removeDemoHomes,
     requestReward, approveReward, holdReward, resetRewardForNextWeek,
-    submitCardForReview, approveCardReview, rejectCardReview, updateReward, deleteReward, setKidPraise, exportBackupJson, importBackupJson, healNegativeCoinBalances, uid
+    submitCardForReview, approveCardReview, rejectCardReview, deleteMission, updateReward, deleteReward, setKidPraise,
+    exportBackupJson, importBackupJson, healNegativeCoinBalances,
+    getStorageHealth, retryLoadLocal, retrySaveLocal, exportRawCorruptedBackup, clearCorruptedLock,
+    hasParentPin, canSetupParentPin, setParentPin, verifyParentPin,
+    setRecoveryCode, hasRecoveryMethod, verifyRecoveryCode,
+    needsLegacyPinMigration, migrateLegacyLocalHomePin,
+    getPinLockRemainingSec, recordPinFailure, resetPinFailures, uid
   };
 })(window);

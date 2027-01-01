@@ -100,8 +100,8 @@ function doGet(e) {
           if (h === 'level_names' && typeof v === 'string' && v.startsWith('[')) {
             try { v = JSON.parse(v); } catch (_) {}
           }
-          if (v === 'true') v = true;
-          if (v === 'false') v = false;
+          if (v === 'true' || v === 'TRUE') v = true;
+          if (v === 'false' || v === 'FALSE') v = false;
           obj[h] = v;
         });
         if (!obj.id || !belongsToHome(name, obj, homeId)) return;
@@ -190,6 +190,25 @@ function doPost(e) {
 
         const tIn = String(rowObj.updated_at || '');
         const tEx = updIdx >= 0 ? String(exRow[updIdx] || '') : '';
+        if (table === 'mission' || table === 'reward') {
+          const delIdx = headers.indexOf('deleted');
+          const actIdx = headers.indexOf('active');
+          const exDel = delIdx >= 0 && (exRow[delIdx] === true || exRow[delIdx] === 'TRUE' || exRow[delIdx] === 'true');
+          const hasInDel = Object.prototype.hasOwnProperty.call(rowObj, 'deleted');
+          const inDel = hasInDel ? (rowObj.deleted === true || rowObj.deleted === 'TRUE' || rowObj.deleted === 'true') : exDel;
+          // Legacy client without `deleted` field must never resurrect or reactivate a tombstoned row
+          if (exDel && !hasInDel) return;
+          if (exDel && !inDel && tIn <= tEx) return;
+          if (inDel) {
+            if (delIdx >= 0) serialized[delIdx] = true;
+            if (actIdx >= 0) serialized[actIdx] = false;
+          }
+          if (tIn > tEx || (tIn === tEx && inDel && !exDel) || (tIn === tEx && inDel === exDel)) {
+            sh.getRange(existIdx + 2, 1, 1, headers.length).setValues([serialized]);
+            written++;
+          }
+          return;
+        }
         if (tIn >= tEx) {
           sh.getRange(existIdx + 2, 1, 1, headers.length).setValues([serialized]);
           written++;

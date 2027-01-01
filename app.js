@@ -118,45 +118,70 @@
           실제 집중: <strong style="color:${isShort ? 'var(--danger)' : 'var(--ok)'};">${esc(formatFocusDuration(elapsed))}</strong> / 목표 ${card.minutes}분 (${pct}%)
           ${isShort ? '<br/><span style="color:var(--danger);font-weight:700;">⚠️ 목표 시간보다 일찍 끝냈어요</span>' : ''}
         </p>
-        ${hp.parentPin ? `
+        ${S.hasParentPin(home.id) ? `
           <div class="field" style="text-align:left;margin-bottom:12px;">
             <label>${esc(home.name)} 부모 PIN (4자리)</label>
             <input class="input" id="spot-pin-input" type="password" inputmode="numeric" maxlength="4" placeholder="설정해 둔 4자리 PIN 입력" />
           </div>
-        ` : `<p class="muted" style="margin:0 0 12px;font-size:0.84rem;">아직 부모 PIN이 설정되지 않아 바로 확인할 수 있어요.</p>`}
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
-          <button type="button" class="btn btn-outline" id="spot-reject">↩️ 다시 하기</button>
-          <button type="button" class="btn btn-ok" id="spot-approve">✅ 확인 · +${card.coin_value}코인</button>
-        </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+            <button type="button" class="btn btn-outline" id="spot-reject">↩️ 다시 하기</button>
+            <button type="button" class="btn btn-ok" id="spot-approve">✅ 확인 · +${card.coin_value}코인</button>
+          </div>
+        ` : `
+          <p style="margin:0 0 12px;padding:10px 12px;border-radius:12px;background:#FEF2F2;color:#991B1B;font-size:0.84rem;font-weight:700;">
+            부모 PIN이 설정되지 않아 현장 바로 확인을 사용할 수 없어요.<br/>부모 기기에서 PIN을 먼저 설정해 주세요.
+          </p>
+        `}
         <button type="button" class="btn btn-outline btn-full" id="spot-cancel">닫기</button>
       </div>
     `);
     const pinInput = document.getElementById('spot-pin-input');
-    const expectedPin = String(hp.parentPin || '');
     function checkSpotPin() {
-      if (!expectedPin) return true;
-      if (!pinInput || pinInput.value.trim() !== expectedPin) {
-        showToast('부모 PIN이 맞지 않아요');
-        if (pinInput) pinInput.focus();
+      if (!S.hasParentPin(home.id)) {
+        showToast('부모 PIN이 설정되지 않아 확인할 수 없어요');
         return false;
       }
+      const remLock = S.getPinLockRemainingSec(home.id);
+      if (remLock > 0) {
+        showToast(`잠시 후 다시 시도해 주세요 (${remLock}초 남음)`);
+        return false;
+      }
+      const enteredVal = pinInput ? pinInput.value.trim() : '';
+      if (!S.verifyParentPin(home.id, enteredVal)) {
+        const failRes = S.recordPinFailure(home.id);
+        if (failRes.lockedSec > 0) {
+          closeModal();
+          showToast(`PIN을 5회 틀려 ${failRes.lockedSec}초 동안 잠겼어요`);
+        } else {
+          showToast(`부모 PIN이 맞지 않아요 (${failRes.fails}/5)`);
+          if (pinInput) { pinInput.value = ''; pinInput.focus(); }
+        }
+        return false;
+      }
+      S.resetPinFailures(home.id);
       return true;
     }
     document.getElementById('spot-cancel').addEventListener('click', closeModal);
-    document.getElementById('spot-approve').addEventListener('click', () => {
-      if (!checkSpotPin()) return;
-      closeModal();
-      const res = S.approveCardReview(card.id);
-      if (res) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '부모님 확인 완료!');
-      else renderK1();
-    });
-    document.getElementById('spot-reject').addEventListener('click', () => {
-      if (!checkSpotPin()) return;
-      closeModal();
-      S.rejectCardReview(card.id);
-      showToast('미션을 다시 도전할 수 있게 돌려놓았어요');
-      renderK1();
-    });
+    const approveBtn = document.getElementById('spot-approve');
+    const rejectBtn = document.getElementById('spot-reject');
+    if (approveBtn) {
+      approveBtn.addEventListener('click', () => {
+        if (!checkSpotPin()) return;
+        closeModal();
+        const res = S.approveCardReview(card.id);
+        if (res && S.getStorageHealth().lastSaveOk) openK3CompletionModal(kid, card.title, Number(card.coin_value) || 1, '부모님 확인 완료!');
+        else renderK1();
+      });
+    }
+    if (rejectBtn) {
+      rejectBtn.addEventListener('click', () => {
+        if (!checkSpotPin()) return;
+        closeModal();
+        S.rejectCardReview(card.id);
+        if (S.getStorageHealth().lastSaveOk) showToast('미션을 다시 도전할 수 있게 돌려놓았어요');
+        renderK1();
+      });
+    }
   }
 
   // Web Audio API 부드러운 타이머 완료 차임벨 (외부 오디오 파일 불필요)
@@ -539,7 +564,7 @@
           <div style="font-size:3.2rem;margin-bottom:10px;">🏠</div>
           <h1 style="margin:0 0 8px;font-size:1.6rem;font-weight:900;">오늘의 미션 시작하기</h1>
           <p class="muted" style="margin:0 0 24px;">아이가 아바타를 한 번 누르면 오늘의 카드와 타이머가 열려요.<br/>부모 설정과 기록은 우리 집 전용으로 안전하게 분리돼요.</p>
-          <button type="button" class="btn btn-primary btn-full" id="btn-welcome-create">+ 우리 집 만들기 (10초)</button>
+          <button type="button" class="btn btn-primary btn-full" id="btn-welcome-create">+ 우리 집 만들기</button>
           <div class="spacer"></div>
           <button type="button" class="btn btn-outline btn-full" id="btn-welcome-pair">🔗 다른 기기 연결 코드 붙여넣기</button>
           <div class="divider"></div>
@@ -707,7 +732,15 @@
           </div>
           <div class="field"><label>테마 색</label><select class="select" id="ch-color">${colorOptions}</select></div>
         </div>
-        <div class="field"><label>우리 집 부모 PIN (4자리 숫자)</label><input class="input" id="ch-pin" maxlength="4" inputmode="numeric" placeholder="예: 1234 (비우면 첫 진입 시 설정)" /></div>
+        <div class="field">
+          <label>우리 집 부모 PIN (필수 · 4자리 숫자)</label>
+          <input class="input" id="ch-pin" type="password" maxlength="4" inputmode="numeric" placeholder="보호자용 4자리 숫자 입력" />
+        </div>
+        <div class="field">
+          <label>PIN 분실 시 복구 코드 (선택 · 가정 코드와 별도)</label>
+          <input class="input" id="ch-recovery" type="password" placeholder="예: 보호자만 아는 단어/숫자 (설정 권장)" />
+          <div class="muted" style="font-size:0.76rem;margin-top:4px;">브라우저 기반 부모 PIN은 일상적인 자녀 오작동 방지용이며, 서버급 보안을 보장하지 않습니다.</div>
+        </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px;">
           <button type="button" class="btn btn-outline" id="ch-cancel">취소</button>
           <button type="button" class="btn btn-primary" id="ch-submit">만들기</button>
@@ -723,13 +756,14 @@
       const avatar = document.getElementById('ch-avatar').value;
       const color = document.getElementById('ch-color').value;
       const pin = document.getElementById('ch-pin').value.trim();
+      const recoveryCode = (document.getElementById('ch-recovery').value || '').trim();
 
       if (!childName) return showToast('자녀 이름을 입력해 주세요');
-      if (pin && !/^\d{4}$/.test(pin)) return showToast('부모 PIN은 숫자 4자리여야 해요');
+      if (!/^\d{4}$/.test(pin)) return showToast('부모 PIN(숫자 4자리)을 필수로 입력해 주세요');
 
-      const created = S.createHome({ homeName, childName, stage, avatar, color, parentPin: pin });
+      const created = S.createHome({ homeName, childName, stage, avatar, color, parentPin: pin, recoveryCode });
       closeModal();
-      showToast(`${created.home.name}가 만들어졌어요!`);
+      if (S.getStorageHealth().lastSaveOk) showToast(`${created.home.name}가 만들어졌어요!`);
       renderK0();
     });
   }
@@ -828,7 +862,7 @@
                        </div>`
                     : card.status === 'skipped'
                       ? `<span class="muted">다음에</span>`
-                      : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속' : '카드 뽑기'}</button>`
+                      : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속하기' : '시작하기'}</button>`
                 }
               </div>
             </div>
@@ -962,28 +996,33 @@
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
           <div style="background:#FFFFFF;border-radius:12px;padding:10px;text-align:center;border:1px solid #E2E8F0;">
-            <div class="muted" style="font-size:0.78rem;">지난주 완료</div>
-            <div style="font-size:1.15rem;font-weight:900;color:#64748B;">${lastCount}개 <span style="font-size:0.78rem;font-weight:700;">(${lastDays}일)</span></div>
+            <div class="muted" style="font-size:0.78rem;">지난주 실천</div>
+            <div style="font-size:1.15rem;font-weight:900;color:#64748B;">${lastCount}건 <span style="font-size:0.78rem;font-weight:700;">(${lastDays}일)</span></div>
           </div>
           <div style="background:#FFFFFF;border-radius:12px;padding:10px;text-align:center;border:1.5px solid #818CF8;">
-            <div style="font-size:0.78rem;font-weight:700;color:#4F46E5;">이번 주 완료</div>
-            <div style="font-size:1.15rem;font-weight:900;color:#4F46E5;">${thisCount}개 <span style="font-size:0.78rem;font-weight:700;">(${thisDays}일)</span></div>
+            <div style="font-size:0.78rem;font-weight:700;color:#4F46E5;">이번 주 실천</div>
+            <div style="font-size:1.15rem;font-weight:900;color:#4F46E5;">${thisCount}건 <span style="font-size:0.78rem;font-weight:700;">(${thisDays}일)</span></div>
           </div>
         </div>
         <div class="muted" style="font-size:0.84rem;font-weight:700;color:#3730A3;">${esc(msg)}</div>
+        <div class="muted" style="font-size:0.74rem;margin-top:4px;">※ 주간 실천 = 완료·확인대기 미션 + 최소선 인정일 합산 (보유 코인과 별도 집계)</div>
       </div>
     `;
   }
 
   function renderHomeGoalGaugeHtml(title, total, goal, pct, rewardText) {
+    const safeGoal = Math.max(1, Number(goal) || 1);
+    const rawPct = Math.round((Number(total) / safeGoal) * 100);
+    const barWidth = Math.min(100, Math.max(0, rawPct));
+    const pctLabel = rawPct > 100 ? `${rawPct}% (목표 초과 달성!)` : `${rawPct}%`;
     return `
       <div class="family-gauge-box">
         <div class="gauge-head">
           <span class="gauge-title">${esc(title)}</span>
-          <span class="gauge-num tabular">${total} / ${goal}</span>
+          <span class="gauge-num tabular">주간 실천 ${total} / ${safeGoal}건</span>
         </div>
-        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-        <div class="gauge-sub">${esc(rewardText || '이번 주 우리 집 보상')} · ${pct}%</div>
+        <div class="progress-track"><div class="progress-fill" style="width:${barWidth}%"></div></div>
+        <div class="gauge-sub">${esc(rewardText || '이번 주 우리 집 보상')} · ${pctLabel} · 완료·확인대기·최소선 합산</div>
       </div>
     `;
   }
@@ -1045,7 +1084,7 @@
           </div>
         </div>
 
-        <p class="timer-note">앱을 닫아도 계속 세요</p>
+        <p class="timer-note">앱을 닫아도 시간이 계속 흘러요 · 00:00이 되면 아래 버튼을 눌러 완료해요</p>
         <button type="button" class="btn btn-primary btn-full" id="btn-timer-done">다 했어 · +${card.coin_value || 1}</button>
         <div class="timer-actions-sub">
           <button type="button" class="btn btn-outline" id="btn-timer-pause">${isPaused ? '다시 시작' : '잠깐 멈춤'}</button>
@@ -1071,7 +1110,9 @@
       const stText = document.getElementById('timer-state-text');
       if (digits) digits.textContent = formatMmSs(rem);
       if (fg) fg.style.strokeDashoffset = (Math.min(1, Math.max(0, 1 - rem / durationMs)) * RING_CIRCUMFERENCE).toFixed(2);
-      if (stText) stText.textContent = rem <= 0 ? '시간이 다 됐어' : (latest.paused_at ? '잠깐 멈춤' : '진행 중');
+      if (stText) stText.textContent = rem <= 0 ? '목표 시간 달성! 아래 완료 버튼을 눌러줘' : (latest.paused_at ? '잠깐 멈춤' : '진행 중');
+      const doneBtnEl = document.getElementById('btn-timer-done');
+      if (doneBtnEl) doneBtnEl.classList.toggle('btn-ok', rem <= 0);
 
       if (rem <= 0 && !latest.paused_at && timerChimedForCard !== latest.id) {
         timerChimedForCard = latest.id;
@@ -1212,10 +1253,11 @@
         peers.push({ emoji: p.avatar, name: p.name, role: p.grade || '친구', isBuddy: false });
       });
     }
-    if (peers.length < 3) {
-      [{ emoji: '🐰', name: '도윤', role: '또래' }, { emoji: '🐻', name: '서연', role: '또래' }, { emoji: '🦊', name: '하준', role: '또래' }]
-        .slice(0, 3 - peers.length)
-        .forEach((p) => peers.push({ emoji: p.emoji, name: p.name, role: p.role, isBuddy: false }));
+    if (peers.length === 0) {
+      peers.push(
+        { emoji: '🌟', name: '별이', role: '가상 응원 캐릭터', isBuddy: false },
+        { emoji: '🦉', name: '부엉이 코치', role: '가상 응원 캐릭터', isBuddy: false }
+      );
     }
     return peers.slice(0, 4);
   }
@@ -1289,7 +1331,7 @@
         <h2 class="celeb-headline">${esc(headline)}</h2>
         <p class="celeb-mission-sub">${esc(title)} · ${esc(subtitle)}!</p>
         <div class="celeb-coin-burst tabular"><svg style="width:15px;height:15px;vertical-align:-2px;display:inline-block" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg> +${coinGain} 코인 획득!</div>
-        <p class="muted tabular" style="margin:8px 0 0;font-weight:700;">이번 주 내 코인 <strong>${myWeekCoins}개</strong></p>
+        <p class="muted tabular" style="margin:8px 0 0;font-weight:700;">보유 코인 <strong>${S.getCoinBalance(kid.id)}코인</strong> · 이번 주 실천 <strong>${myWeekCoins}건</strong></p>
         ${stickerNote}
 
         <div class="celeb-friends-stage">
@@ -1340,7 +1382,7 @@
 
     const wk = S.ensureCurrentWeek(home.id);
     const myBalance = S.getCoinBalance(kid.id);
-    const myWeekCoins = S.getWeekCoins(kid.id, wk.week_id);
+    const myWeekPractice = S.getWeekMissionCount(kid.id, wk.week_id);
     const activeDays = S.getActiveDaysInWeek(kid.id, wk.week_id);
     const lvl = S.getKidLevel(kid.id);
     const homeTotal = S.getHomeWeekTotal(home.id, wk.week_id);
@@ -1350,13 +1392,13 @@
 
     let boardInner = '';
     if (kid.board_mode === 'sticker20') {
-      const filled = Math.min(20, myWeekCoins);
+      const filled = Math.min(20, myWeekPractice);
       const cells = Array.from({ length: 20 }, (_, i) => `<div class="sticker-cell ${i < filled ? 'filled' : ''}">${i < filled ? '⭐' : i + 1}</div>`).join('');
       boardInner = `
         <div class="panel">
           <div class="gauge-head">
             <span class="gauge-title">내 20칸 스티커 보드</span>
-            <span class="gauge-num tabular">${filled} / 20</span>
+            <span class="gauge-num tabular">주간 실천 ${filled} / 20</span>
           </div>
           <div class="sticker-grid">${cells}</div>
         </div>
@@ -1374,17 +1416,18 @@
             <div class="level-step ${lvl.pct >= 70 ? 'reached' : ''}">Lv.2<br/>70%</div>
             <div class="level-step ${lvl.pct >= 100 ? 'reached' : ''}">Lv.3<br/>100%</div>
           </div>
-          <p class="muted tabular" style="margin:12px 0 0;">이번 주 ${lvl.earned} / ${lvl.goal} 코인</p>
+          <p class="muted tabular" style="margin:12px 0 0;">주간 실천 ${lvl.earned} / ${lvl.goal}건 (완료·확인대기·최소선 합산)</p>
         </div>
       `;
     }
 
     document.getElementById('screen-k4').innerHTML = `
       <div class="kpi-strip">
-        <div class="kpi-box"><div class="kpi-val tabular">${myBalance}</div><div class="kpi-lbl">내 코인</div></div>
-        <div class="kpi-box"><div class="kpi-val tabular">${myWeekCoins}</div><div class="kpi-lbl">이번 주</div></div>
+        <div class="kpi-box"><div class="kpi-val tabular">${myBalance}</div><div class="kpi-lbl">보유 코인</div></div>
+        <div class="kpi-box"><div class="kpi-val tabular">${myWeekPractice}건</div><div class="kpi-lbl">주간 실천</div></div>
         <div class="kpi-box"><div class="kpi-val tabular">${activeDays}일</div><div class="kpi-lbl">0분 아닌 날</div></div>
       </div>
+      <p class="muted" style="font-size:0.76rem;margin:-4px 0 12px;text-align:center;">※ 주간 실천은 이번 주 완료·확인대기 미션과 최소선 인정일 합산이며, 보유 코인 원장과 별도 집계됩니다.</p>
       <div class="kid-layout">
         <div>${boardInner}</div>
         <div>${renderHomeGoalGaugeHtml(gaugeTitle, homeTotal, homeGoal, homePct, wk.reward_text)}</div>
@@ -1400,6 +1443,7 @@
     const kid = S.getKid(activeKidId);
     if (!kid) return;
     try {
+      const targetOrigin = location.protocol.startsWith('http') ? location.origin : '*';
       frame.contentWindow.postMessage({
         type: 'TM_SYNC_KID',
         kidId: kid.id,
@@ -1407,7 +1451,7 @@
         kidName: kid.name,
         coins: S.getCoinBalance(kid.id),
         avatarState: S.parseAvatarState(kid.avatar_state)
-      }, '*');
+      }, targetOrigin);
     } catch (_) {}
   }
 
@@ -1426,7 +1470,9 @@
   }
 
   window.addEventListener('message', (ev) => {
-    if (location.protocol.startsWith('http') && ev.origin && ev.origin !== location.origin) return;
+    if (location.protocol.startsWith('http') && ev.origin !== location.origin) return;
+    const avFrame = document.getElementById('avatar-studio-frame');
+    if (avFrame && avFrame.contentWindow && ev.source !== avFrame.contentWindow) return;
     const d = ev.data;
     if (!d || typeof d !== 'object') return;
     if (d.type === 'TM_READY') {
@@ -1537,16 +1583,52 @@
 
   // ---- 가정별 독립 4자리 PIN 게이트 (+ 분실 재설정) ----
   function openParentPinGate(homeId) {
-    const lockUntil = Number(sessionStorage.getItem('tm_pin_lock_until') || 0);
-    if (Date.now() < lockUntil) {
-      const sec = Math.ceil((lockUntil - Date.now()) / 1000);
-      showToast(`잠시 후 다시 시도해 주세요 (${sec}초 남음)`);
+    const stHealth = S.getStorageHealth();
+    if (stHealth.writeLocked) {
+      openModal(`
+        <div style="text-align:left;">
+          <div class="modal-emoji" style="text-align:center;">🛡️</div>
+          <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">저장소 보호 잠금 중이에요</h2>
+          <p class="muted" style="margin:0 0 14px;font-size:0.88rem;line-height:1.55;">
+            기기 저장소 읽기 실패 또는 데이터 손상이 감지되어 원본 보호 잠금 상태입니다.<br/>
+            잠금 중에는 보호자 진입이나 PIN 전환을 진행할 수 없어요. 상단 경고 배너에서 <strong>백업 내보내기</strong> 또는 <strong>다시 읽기</strong>를 먼저 진행해 주세요.
+          </p>
+          <button type="button" class="btn btn-primary btn-full" id="btn-storage-lock-close">확인</button>
+        </div>
+      `);
+      document.getElementById('btn-storage-lock-close').addEventListener('click', closeModal);
+      return;
+    }
+    const remSec = S.getPinLockRemainingSec(homeId);
+    if (remSec > 0) {
+      showToast(`잠시 후 다시 시도해 주세요 (${remSec}초 남음)`);
       return;
     }
     const home = S.getHome(homeId);
     if (!home) return;
-    const hp = S.getHomePref(homeId);
-    const isSetup = !hp.parentPin;
+    const hasPin = S.hasParentPin(homeId);
+    const isSetup = !hasPin && S.canSetupParentPin(homeId);
+
+    if (!hasPin && !isSetup) {
+      if (S.needsLegacyPinMigration(homeId)) {
+        openLegacyMigrationModal(home);
+        return;
+      }
+      openModal(`
+        <div style="text-align:left;">
+          <div class="modal-emoji" style="text-align:center;">🛡️</div>
+          <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">보호자 인증 정보가 필요해요</h2>
+          <p class="muted" style="margin:0 0 14px;font-size:0.88rem;line-height:1.5;">
+            이 기기에는 <strong>${esc(home.name)}</strong>의 부모 PIN 정보가 연결되어 있지 않아 임의로 새 PIN을 만들 수 없어요.<br/>
+            부모 기기에서 최신 <strong>기기 연결 코드</strong>를 다시 복사해 연결하거나, 부모 기기에서 직접 관리해 주세요.
+          </p>
+          <button type="button" class="btn btn-primary btn-full" id="btn-pin-blocked-close">확인</button>
+        </div>
+      `);
+      document.getElementById('btn-pin-blocked-close').addEventListener('click', closeModal);
+      return;
+    }
+
     let entered = '';
 
     function draw() {
@@ -1561,6 +1643,7 @@
         <div class="pin-display">${dots}</div>
         <div class="pin-pad">${keys}</div>
         ${!isSetup ? `<div style="margin-top:14px;"><button type="button" class="muted" id="btn-forgot-pin" style="text-decoration:underline;font-size:0.82rem;">PIN을 잊었나요?</button></div>` : ''}
+        <p class="muted" style="margin:10px 0 0;font-size:0.74rem;">브라우저 기반 PIN은 일상적인 오작동 방지용이며 서버급 보안을 보장하지 않습니다.</p>
       `);
 
       const forgotBtn = document.getElementById('btn-forgot-pin');
@@ -1576,30 +1659,35 @@
           if (entered.length < 4) { entered += k; draw(); }
           if (entered.length === 4) {
             setTimeout(() => {
+              const lockNow = S.getPinLockRemainingSec(homeId);
+              if (lockNow > 0) {
+                closeModal();
+                showToast(`잠시 후 다시 시도해 주세요 (${lockNow}초 남음)`);
+                return;
+              }
               if (isSetup) {
-                S.updateHomePref(homeId, { parentPin: entered });
+                const ok = S.setParentPin(homeId, entered);
+                if (!ok) return;
                 activeParentHomeId = homeId;
                 p2KidId = (S.getHomeKids(homeId)[0] || {}).id || null;
                 closeModal();
                 showToast(`${home.name} 부모 PIN이 저장됐어요`);
                 navigate('p1');
-              } else if (entered === hp.parentPin) {
+              } else if (S.verifyParentPin(homeId, entered)) {
+                S.resetPinFailures(homeId);
                 activeParentHomeId = homeId;
                 p2KidId = (S.getHomeKids(homeId)[0] || {}).id || null;
                 closeModal();
                 navigate('p1');
               } else {
                 entered = '';
-                const fails = (Number(sessionStorage.getItem('tm_pin_fails') || 0) + 1);
-                sessionStorage.setItem('tm_pin_fails', String(fails));
-                if (fails >= 5) {
-                  sessionStorage.setItem('tm_pin_lock_until', String(Date.now() + 30000));
-                  sessionStorage.setItem('tm_pin_fails', '0');
+                const failRes = S.recordPinFailure(homeId);
+                if (failRes.lockedSec > 0) {
                   closeModal();
-                  showToast('PIN을 5회 틀려 30초 동안 잠겼어요');
+                  showToast(`PIN을 5회 틀려 ${failRes.lockedSec}초 동안 잠겼어요`);
                   return;
                 }
-                showToast(`PIN이 맞지 않아요 (${fails}/5)`);
+                showToast(`PIN이 맞지 않아요 (${failRes.fails}/5)`);
                 draw();
               }
             }, 120);
@@ -1611,19 +1699,135 @@
     draw();
   }
 
+  function downloadTextFile(filename, text, mimeType) {
+    const blob = new Blob([text], { type: mimeType || 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function openLegacyMigrationModal(home) {
+    openModal(`
+      <div style="text-align:left;">
+        <div class="modal-emoji" style="text-align:center;">🛡️</div>
+        <h2 style="margin:0 0 8px;font-size:1.15rem;text-align:center;">기존 로컬 가정 안전 백업 · PIN 전환</h2>
+        <p class="muted" style="margin:0 0 12px;font-size:0.85rem;line-height:1.55;">
+          <strong>${esc(home.name)}</strong>은 이전 버전(v2.6.0 이하)에서 PIN 없이 만든 로컬 가정입니다.<br/>
+          보안 강화를 위해 부모 화면이 바로 열리지 않으며, <strong>기존 학습 기록은 모두 보존</strong>됩니다.
+          먼저 데이터를 백업한 뒤 보호자 본인 확인을 거쳐 새 부모 PIN과 전용 복구 코드를 설정해 주세요.
+        </p>
+        <button type="button" class="btn btn-soft btn-full" id="btn-legacy-backup" style="margin-bottom:12px;">💾 기존 데이터 백업 다운로드 (JSON)</button>
+        <div class="divider" style="margin:10px 0;"></div>
+        <div class="field" style="margin-bottom:10px;">
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:0.83rem;line-height:1.45;color:var(--ink);">
+            <input type="checkbox" id="legacy-confirm-check" style="margin-top:2px;" />
+            <span>보호자 본인의 로컬 기기이며, 기존 기록을 유지한 채 부모 PIN과 복구 코드를 등록합니다.</span>
+          </label>
+        </div>
+        <div class="field">
+          <label>기존 가정 이름 확인 (정확히 입력: <strong>${esc(home.name)}</strong>)</label>
+          <input class="input" id="legacy-home-name" placeholder="${esc(home.name)}" />
+        </div>
+        <div class="field">
+          <label>새 부모 PIN (4자리 숫자)</label>
+          <input class="input" id="legacy-new-pin" type="password" maxlength="4" inputmode="numeric" placeholder="4자리 숫자" />
+        </div>
+        <div class="field">
+          <label>새 부모 PIN 한 번 더 입력</label>
+          <input class="input" id="legacy-new-pin2" type="password" maxlength="4" inputmode="numeric" placeholder="4자리 숫자 재입력" />
+        </div>
+        <div class="field">
+          <label>보호자 전용 복구 코드 (4자 이상 · PIN 분실 시 사용)</label>
+          <input class="input" id="legacy-recovery" type="password" placeholder="예: 보호자만 아는 단어/숫자 4자 이상" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button type="button" class="btn btn-outline" id="btn-legacy-cancel">닫기</button>
+          <button type="button" class="btn btn-primary" id="btn-legacy-migrate">PIN 등록 · 전환</button>
+        </div>
+        <p class="muted" style="margin:10px 0 0;font-size:0.74rem;">브라우저 기반 PIN은 일상적인 오작동 방지용이며 서버급 보안을 보장하지 않습니다.</p>
+      </div>
+    `);
+    document.getElementById('btn-legacy-cancel').addEventListener('click', closeModal);
+    document.getElementById('btn-legacy-backup').addEventListener('click', () => {
+      try {
+        const json = S.exportBackupJson(home.id);
+        downloadTextFile(`today_mission_${home.name}_backup_${S.formatDateLocal(new Date())}.json`, json, 'application/json');
+        showToast('기존 데이터를 안전하게 백업 파일로 저장했어요');
+      } catch (_) {
+        showToast('백업 파일을 만들지 못했어요');
+      }
+    });
+    document.getElementById('btn-legacy-migrate').addEventListener('click', () => {
+      const confirmed = document.getElementById('legacy-confirm-check').checked;
+      const homeNameConfirm = document.getElementById('legacy-home-name').value.trim();
+      const newPin = document.getElementById('legacy-new-pin').value.trim();
+      const newPin2 = document.getElementById('legacy-new-pin2').value.trim();
+      const recoveryCode = document.getElementById('legacy-recovery').value.trim();
+      if (newPin !== newPin2) return showToast('새 부모 PIN 확인이 일치하지 않아요');
+      const res = S.migrateLegacyLocalHomePin(home.id, { confirmed, homeNameConfirm, newPin, recoveryCode });
+      if (!res.ok) {
+        if (res.lockedSec > 0) closeModal();
+        return showToast(res.message || '전환을 완료하지 못했어요');
+      }
+      activeParentHomeId = home.id;
+      p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null;
+      closeModal();
+      showToast(`${home.name} 부모 PIN과 복구 코드 등록을 완료했어요`);
+      navigate('p1');
+    });
+  }
+
   function openPinResetModal(home) {
-    const hp = S.getHomePref(home.id);
-    const hasCode = Boolean(hp.familyCode && hp.familyCode.trim());
-    const a = 13 + Math.floor(Math.random() * 9);
-    const b = 7 + Math.floor(Math.random() * 8);
-    const ans = String(a * b);
+    const remSec = S.getPinLockRemainingSec(home.id);
+    if (remSec > 0) {
+      showToast(`잠시 후 다시 시도해 주세요 (${remSec}초 남음)`);
+      return;
+    }
+    const recMethod = S.hasRecoveryMethod(home.id);
+    if (recMethod.type === 'none') {
+      const isPaired = recMethod.reason === 'paired_device';
+      openModal(`
+        <div style="text-align:left;">
+          <h2 style="margin:0 0 8px;font-size:1.15rem;">🔐 ${esc(home.name)} 부모 PIN 복구 안내</h2>
+          <p class="muted" style="margin:0 0 12px;font-size:0.86rem;line-height:1.55;">
+            ${isPaired
+              ? '이 기기는 <strong>기기 연결 코드로 합류한 자녀/보조 기기</strong>입니다. 보안상 가족 동기화 코드만으로는 부모 PIN을 재설정할 수 없어요.<br/>부모 기기에서 보호자 전용 복구 코드로 PIN을 변경한 뒤, 최신 <strong>기기 연결 코드</strong>를 다시 연결해 주세요.'
+              : '이 기기에는 미리 설정된 <strong>보호자 전용 복구 코드</strong>가 없어 보안상 앱 안에서 PIN을 바로 재설정할 수 없어요. (가족 동기화 코드는 동기화 전용이며 PIN 복구에 사용되지 않습니다.)<br/>기존 학습 기록은 안전하게 보존됩니다. 아래 버튼으로 먼저 <strong>현재 데이터를 백업(JSON)</strong>해 둔 뒤 복구 절차를 진행해 주세요.'}
+          </p>
+          ${!isPaired ? `<button type="button" class="btn btn-primary btn-full" id="reset-safe-backup" style="margin-bottom:8px;">💾 기존 데이터 백업 다운로드 (JSON)</button>` : ''}
+          <button type="button" class="btn btn-outline btn-full" id="reset-cancel">닫기</button>
+        </div>
+      `);
+      document.getElementById('reset-cancel').addEventListener('click', closeModal);
+      const backupBtn = document.getElementById('reset-safe-backup');
+      if (backupBtn) {
+        backupBtn.addEventListener('click', () => {
+          try {
+            const json = S.exportBackupJson(home.id);
+            downloadTextFile(`today_mission_${home.name}_backup_${S.formatDateLocal(new Date())}.json`, json, 'application/json');
+            showToast('기존 데이터를 안전하게 백업 파일로 저장했어요');
+          } catch (_) {
+            showToast('백업 파일을 만들지 못했어요');
+          }
+        });
+      }
+      return;
+    }
+
     openModal(`
       <div style="text-align:left;">
         <h2 style="margin:0 0 6px;font-size:1.2rem;">🔑 ${esc(home.name)} 부모 PIN 재설정</h2>
-        <p class="muted" style="margin:0 0 14px;font-size:0.88rem;">${hasCode ? '설정해 둔 가정 코드를 입력하면 새 PIN을 만들 수 있어요.' : `보호자 확인을 위해 아래 계산 답(<strong>${a} × ${b}</strong>)을 입력해 주세요.`}</p>
+        <p class="muted" style="margin:0 0 14px;font-size:0.86rem;">
+          부모 기기에 미리 설정해 둔 <strong>보호자 전용 복구 코드</strong>를 입력하면 새 PIN을 만들 수 있어요. (가족 동기화 코드와는 별도입니다)
+        </p>
         <div class="field">
-          <label>${hasCode ? '우리 집 가정 코드' : `보호자 확인: ${a} × ${b} = ?`}</label>
-          <input class="input" id="reset-verify" inputmode="${hasCode ? 'text' : 'numeric'}" placeholder="${hasCode ? '가정 코드 입력' : '계산 결과 숫자 입력'}" />
+          <label>보호자 전용 복구 코드</label>
+          <input class="input" id="reset-verify" type="password" placeholder="보호자 복구 코드 입력" />
         </div>
         <div class="field">
           <label>새 부모 PIN (4자리 숫자)</label>
@@ -1637,13 +1841,27 @@
     `);
     document.getElementById('reset-cancel').addEventListener('click', closeModal);
     document.getElementById('reset-confirm').addEventListener('click', () => {
+      const lockNow = S.getPinLockRemainingSec(home.id);
+      if (lockNow > 0) {
+        closeModal();
+        showToast(`잠시 후 다시 시도해 주세요 (${lockNow}초 남음)`);
+        return;
+      }
       const verify = document.getElementById('reset-verify').value.trim();
       const newPin = document.getElementById('reset-new-pin').value.trim();
-      if (hasCode && verify !== hp.familyCode.trim()) return showToast('가정 코드가 맞지 않아요');
-      if (!hasCode && verify !== ans) return showToast('보호자 확인 답이 맞지 않아요');
+      if (!S.verifyRecoveryCode(home.id, verify)) {
+        const failRes = S.recordPinFailure(home.id);
+        if (failRes.lockedSec > 0) {
+          closeModal();
+          showToast(`복구 확인을 5회 틀려 ${failRes.lockedSec}초 동안 잠겼어요`);
+        } else {
+          showToast(`보호자 전용 복구 코드가 맞지 않아요 (${failRes.fails}/5)`);
+        }
+        return;
+      }
       if (!/^\d{4}$/.test(newPin)) return showToast('새 PIN은 숫자 4자리여야 해요');
-      S.updateHomePref(home.id, { parentPin: newPin });
-      sessionStorage.removeItem('tm_pin_fails');
+      const ok = S.setParentPin(home.id, newPin);
+      if (!ok) return;
       activeParentHomeId = home.id;
       p2KidId = (S.getHomeKids(home.id)[0] || {}).id || null;
       closeModal();
@@ -1726,31 +1944,35 @@
     if (kids.length === 1) {
       const k = kids[0];
       const bal = S.getCoinBalance(k.id);
+      const weekPractice = S.getWeekMissionCount(k.id, wk.week_id);
       const activeDays = S.getActiveDaysInWeek(k.id, wk.week_id);
       const lvl = S.getKidLevel(k.id);
       detailBlock = `
         <div class="divider"></div>
-        <div class="kpi-strip" style="margin-bottom:0;">
+        <div class="kpi-strip" style="margin-bottom:6px;grid-template-columns:repeat(4,1fr);">
           <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">${bal}</div><div class="kpi-lbl">보유 코인</div></div>
+          <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">${weekPractice}건</div><div class="kpi-lbl">주간 실천</div></div>
           <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">${activeDays}일</div><div class="kpi-lbl">0분 아닌 날</div></div>
           <div class="kpi-box"><div class="kpi-val tabular" style="color:var(--parent)">Lv.${lvl.level}</div><div class="kpi-lbl">${esc(lvl.name)}</div></div>
         </div>
+        <p class="muted" style="font-size:0.76rem;margin:0;">※ 주간 실천 = 완료·확인대기 미션 + 최소선 인정일 합산 (보유 코인 원장과 별도 집계)</p>
       `;
     } else {
       const rows = kids.map((k) => {
-        const weekC = S.getWeekCoins(k.id, wk.week_id);
+        const bal = S.getCoinBalance(k.id);
+        const weekPractice = S.getWeekMissionCount(k.id, wk.week_id);
         const activeDays = S.getActiveDaysInWeek(k.id, wk.week_id);
         const lvl = S.getKidLevel(k.id);
         return `
           <div class="sibling-row">
             <div><strong>${esc(k.avatar)} ${esc(k.name)}</strong> <span class="muted">· ${esc(k.grade)}</span></div>
-            <div class="tabular" style="font-size:0.9rem;display:flex;gap:12px;">
-              <span>${weekC}코인</span><span>${activeDays}일</span><span class="badge">Lv.${lvl.level}</span>
+            <div class="tabular" style="font-size:0.86rem;display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+              <span>보유 ${bal}코인</span><span>주간 실천 ${weekPractice}건</span><span>${activeDays}일</span><span class="badge">Lv.${lvl.level}</span>
             </div>
           </div>
         `;
       }).join('');
-      detailBlock = `<div class="spacer"></div><details class="sibling-fold"><summary>우리 집 자녀별 현황 (비교 방지 · 부모만)</summary>${rows}</details>`;
+      detailBlock = `<div class="spacer"></div><details class="sibling-fold"><summary>우리 집 자녀별 현황 (비교 방지 · 부모만)</summary><div class="muted" style="font-size:0.76rem;margin:6px 0 4px;">※ 주간 실천 = 완료·확인대기 미션 + 최소선 인정일 합산 (보유 코인 원장과 별도)</div>${rows}</details>`;
     }
 
     // 최근 코인 원장 10건
@@ -2115,7 +2337,7 @@
     `).join('');
 
     const missions = st.mission
-      .filter((m) => m.home_id === home.id && m.kid_id === kid.id)
+      .filter((m) => m.home_id === home.id && m.kid_id === kid.id && !m.deleted)
       .sort((a, b) => (a.sort || 0) - (b.sort || 0));
 
     const missionHtml = missions.map((m) => `
@@ -2183,7 +2405,7 @@
 
         <div class="panel">
           <h3 style="margin:0 0 12px;font-size:1.05rem;">${esc(home.name)} 이번 주 목표</h3>
-          <div class="field"><label>주간 목표(코인)</label><input class="input" id="wk-goal" type="number" min="5" max="200" value="${wk.goal}" /></div>
+          <div class="field"><label>주간 목표(주간 실천 건수 · 완료·확인대기·최소선 합산)</label><input class="input" id="wk-goal" type="number" min="5" max="200" value="${wk.goal}" /></div>
           <div class="field"><label>우리 집 주간 보상</label><input class="input" id="wk-reward" value="${esc(wk.reward_text)}" /></div>
           <div class="field"><label>자녀별 주간 마켓 신청 상한</label><input class="input" id="wk-cap" type="number" min="1" max="10" value="${wk.weekly_reward_cap || 2}" /></div>
           <button type="button" class="btn btn-primary btn-full" id="btn-save-week">이번 주 목표 저장</button>
@@ -2273,12 +2495,28 @@
 
     el.querySelectorAll('[data-del-m]').forEach((b) => {
       b.addEventListener('click', () => {
-        const idx = st.mission.findIndex((x) => x.id === b.dataset.delM && x.home_id === home.id);
-        if (idx < 0) return;
-        st.mission.splice(idx, 1);
-        S.save([], home.id);
-        showToast('미션을 삭제했어요');
-        renderP2();
+        const m = st.mission.find((x) => x.id === b.dataset.delM && x.home_id === home.id && !x.deleted);
+        if (!m) return;
+        openModal(`
+          <div style="text-align:left;">
+            <h2 style="margin:0 0 8px;font-size:1.15rem;">🗑️ '${esc(m.title)}' 미션 삭제</h2>
+            <p class="muted" style="margin:0 0 14px;font-size:0.86rem;line-height:1.5;">
+              오늘 아직 시작하지 않은 <strong>대기 카드만 제거</strong>되며, 이미 진행 중이거나 확인 대기·완료된 학습 기록은 안전하게 보존됩니다.<br/>
+              구글 시트 동기화 시에도 삭제 상태가 유지됩니다.
+            </p>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <button type="button" class="btn btn-outline" id="del-m-cancel">취소</button>
+              <button type="button" class="btn btn-primary" id="del-m-confirm" style="background:var(--danger);border-color:var(--danger);">삭제하기</button>
+            </div>
+          </div>
+        `);
+        document.getElementById('del-m-cancel').addEventListener('click', closeModal);
+        document.getElementById('del-m-confirm').addEventListener('click', () => {
+          closeModal();
+          const ok = S.deleteMission(m.id, home.id);
+          if (ok) showToast('미션을 삭제했어요 (진행·완료 기록은 보존됩니다)');
+          renderP2();
+        });
       });
     });
 
@@ -2749,8 +2987,8 @@
             <button type="button" class="btn btn-primary" id="btn-s1-sync">지금 동기화</button>
           </div>
           <div class="divider"></div>
-          <h3 style="margin:0 0 6px;font-size:1rem;">새 패드·폰 3초 연결</h3>
-          <p class="muted" style="margin:0 0 10px;">긴 시트 주소를 손으로 치지 않고, 코드 한 번 복사로 다른 기기에 똑같이 세팅해요.</p>
+          <h3 style="margin:0 0 6px;font-size:1rem;">새 패드·폰 간편 연결</h3>
+          <p class="muted" style="margin:0 0 10px;">긴 시트 주소를 손으로 치지 않고, 코드 한 번 복사로 다른 기기에 똑같이 세팅해요. (평문 PIN·보호자 복구 코드는 포함되지 않으며, 연결된 자녀 기기에서는 동기화 코드로 PIN을 재설정할 수 없습니다)</p>
           <button type="button" class="btn btn-soft btn-full" id="btn-copy-pair">🔗 기기 연결 코드 복사</button>
         </div>
 
@@ -2766,10 +3004,18 @@
           <div class="field">
             <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--ink);">
               <input type="checkbox" id="s1-campfire" ${hp.showCampfire !== false ? 'checked' : ''} />
-              K1 오늘 화면에 함께하는 캠프파이어 표시
+              K1 오늘 화면에 지난주 대비 성장 비교 카드 표시
             </label>
           </div>
-          <div class="field"><label>${esc(home.name)} 부모 PIN 변경 (4자리)</label><input class="input" id="s1-pin" maxlength="4" inputmode="numeric" placeholder="새 4자리 숫자 (비우면 유지)" /></div>
+          <div class="field">
+            <label>${esc(home.name)} 부모 PIN 변경 (4자리)</label>
+            <input class="input" id="s1-pin" type="password" maxlength="4" inputmode="numeric" placeholder="새 4자리 숫자 (비우면 유지)" />
+          </div>
+          <div class="field">
+            <label>보호자 전용 PIN 복구 코드 ${hp.fromPairCode ? '(부모 기기 전용)' : (hp.recoveryCodeHash ? '(설정됨)' : '(미설정 · 등록 권장)')}</label>
+            <input class="input" id="s1-recovery" type="password" placeholder="${hp.fromPairCode ? '자녀/연결 기기에서는 설정 불가' : '새 복구 코드 입력 (비우면 유지)'}" ${hp.fromPairCode ? 'disabled' : ''} />
+            <div class="muted" style="font-size:0.76rem;margin-top:4px;">가족 동기화 코드와 분리된 보호자 전용 복구 수단입니다. 부모 기기에서만 사용되며, 브라우저 기반 PIN은 일상적인 오작동 방지용입니다.</div>
+          </div>
           <div class="divider"></div>
           <button type="button" class="btn btn-outline btn-full" id="btn-export-json">${esc(home.name)} 백업 내보내기 (JSON)</button>
           <div class="spacer"></div>
@@ -2780,7 +3026,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.0</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.6.4</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -2815,10 +3061,6 @@
 
     document.getElementById('btn-s1-save').addEventListener('click', () => {
       const newHomeName = document.getElementById('s1-home-name').value.trim();
-      if (newHomeName && newHomeName !== home.name) {
-        home.name = newHomeName; home.updated_at = new Date().toISOString();
-        S.save([{ table: 'home', row: home }], home.id);
-      }
       const rawScriptUrl = document.getElementById('s1-url').value.trim();
       if (rawScriptUrl && !/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec/.test(rawScriptUrl)) {
         return showToast('Apps Script 웹앱 주소는 https://script.google.com/macros/s/.../exec 형식이어야 해요');
@@ -2826,20 +3068,37 @@
       const homePatch = {
         familyCode: document.getElementById('s1-code').value.trim(),
         scriptUrl: rawScriptUrl,
-        deviceName: document.getElementById('s1-device').value.trim() || `${home.name} 기기`,
+        deviceName: document.getElementById('s1-device').value.trim() || `${newHomeName || home.name} 기기`,
         showCampfire: document.getElementById('s1-campfire').checked
       };
       const newPin = document.getElementById('s1-pin').value.trim();
-      if (newPin) {
-        if (!/^\d{4}$/.test(newPin)) return showToast('PIN은 숫자 4자리여야 해요');
-        homePatch.parentPin = newPin;
+      if (newPin && !/^\d{4}$/.test(newPin)) return showToast('PIN은 숫자 4자리여야 해요');
+      const newRecovery = (document.getElementById('s1-recovery').value || '').trim();
+      if (newRecovery && hp.fromPairCode) return showToast('보호자 복구 코드는 부모 기기에서만 변경할 수 있어요');
+      if (S.getStorageHealth().writeLocked) return showToast('저장소 보호 잠금 상태입니다. 백업 또는 다시 읽기를 먼저 진행해 주세요');
+
+      // Each write is independent; preserve all failures even if a later write succeeds.
+      const failures = [];
+      if (newHomeName && newHomeName !== home.name) {
+        home.name = newHomeName; home.updated_at = new Date().toISOString();
+        if (!S.save([{ table: 'home', row: home }], home.id)) failures.push('가정 이름');
       }
       S.updateHomePref(home.id, homePatch);
+      if (!S.getStorageHealth().lastSaveOk) failures.push('기본 설정');
+      if (newPin && !S.setParentPin(home.id, newPin)) failures.push('부모 PIN');
+      if (newRecovery && !S.setRecoveryCode(home.id, newRecovery)) failures.push('보호자 복구 코드');
 
       const lockChecked = document.getElementById('s1-lock-home').checked;
-      if (lockChecked) S.updateLocalPref({ lockedHomeId: home.id });
-      else if (pref.lockedHomeId === home.id) S.updateLocalPref({ lockedHomeId: '' });
+      if (lockChecked !== (pref.lockedHomeId === home.id)) {
+        S.updateLocalPref({ lockedHomeId: lockChecked ? home.id : '' });
+        if (!S.getStorageHealth().lastSaveOk) failures.push('기기 고정');
+      }
 
+      if (failures.length) {
+        // Do not rerender: failed PIN/recovery entries and all other typed fields must survive retry.
+        return showToast(`${failures.join(', ')} 저장 중 오류가 발생했어요. 일부 변경은 저장되었을 수 있어요. 입력을 유지했으니 다시 확인해 주세요.`);
+      }
+      if (!S.getStorageHealth().lastSaveOk) return showToast('저장 상태를 확인하지 못했어요. 입력을 유지했으니 다시 확인해 주세요.');
       showToast(`${home.name} 설정을 저장했어요`);
       renderS1();
     });
@@ -2996,16 +3255,78 @@
       const nowDate = S.formatDateLocal(new Date());
       if (nowDate !== lastRenderedDate) {
         lastRenderedDate = nowDate;
-        if (currentRoute === 'k1' || currentRoute === 'p1' || currentRoute === 'k4') render();
+        if (currentRoute === 'k2') {
+          renderTopbar();
+        } else if (['k1', 'k4', 'k5', 'p1', 'p2', 'p3', 'p4'].includes(currentRoute)) {
+          render();
+        }
       }
     }
     setInterval(checkDateRollover, 60000);
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') checkDateRollover();
+      if (document.visibilityState === 'visible') {
+        checkDateRollover();
+        if (currentRoute === 'k2') renderK2();
+      }
     });
-    window.addEventListener('tm:storage-error', () => {
-      showToast('기기 저장 공간이 부족해요! 부모 설정에서 백업 파일을 저장해 주세요');
+
+    function renderStorageHealthBanner() {
+      const h = S.getStorageHealth();
+      let bar = document.getElementById('tm-storage-health-bar');
+      if (h.lastSaveOk && !h.loadCorrupted && !h.loadReadFailed) {
+        if (bar) bar.remove();
+        return;
+      }
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'tm-storage-health-bar';
+        bar.style.cssText = 'position:sticky;top:0;z-index:999;background:#FEF2F2;border-bottom:2px solid #FCA5A5;color:#991B1B;padding:10px 14px;font-size:0.84rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;';
+        document.body.prepend(bar);
+      }
+      bar.innerHTML = `
+        <div style="font-weight:700;">⚠️ ${esc(h.lastError || '저장 오류가 발생했습니다. 변경 사항이 기기에 저장되지 않았을 수 있어요.')}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          ${(h.loadReadFailed || h.loadCorrupted) ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-reload" style="background:#fff;border-color:#FCA5A5;color:#991B1B;">다시 읽기</button>` : ''}
+          ${!h.loadCorrupted && !h.loadReadFailed ? `<button type="button" class="btn btn-sm btn-outline" id="btn-storage-retry" style="background:#fff;border-color:#FCA5A5;color:#991B1B;">다시 저장</button>` : ''}
+          ${!h.loadReadFailed ? `<button type="button" class="btn btn-sm btn-primary" id="btn-storage-export" style="background:#DC2626;border-color:#DC2626;">백업 내보내기</button>` : ''}
+        </div>
+      `;
+      const reloadBtn = document.getElementById('btn-storage-reload');
+      if (reloadBtn) {
+        reloadBtn.addEventListener('click', () => {
+          const ok = S.retryLoadLocal();
+          renderStorageHealthBanner();
+          if (ok) {
+            showToast('저장소 데이터를 안전하게 다시 불러왔어요!');
+            render();
+          }
+        });
+      }
+      const retryBtn = document.getElementById('btn-storage-retry');
+      if (retryBtn) {
+        retryBtn.addEventListener('click', () => {
+          const ok = S.retrySaveLocal();
+          renderStorageHealthBanner();
+          if (ok) showToast('저장에 다시 성공했어요!');
+        });
+      }
+      const expBtn = document.getElementById('btn-storage-export');
+      if (expBtn) {
+        expBtn.addEventListener('click', () => {
+          const raw = S.exportRawCorruptedBackup();
+          const content = raw || JSON.stringify(S.getState(), null, 2);
+          downloadTextFile(`today_mission_recovery_backup_${S.formatDateLocal(new Date())}.json`, content, 'application/json');
+          showToast('복구용 백업 파일을 저장했어요');
+        });
+      }
+    }
+
+    window.addEventListener('tm:storage-error', (ev) => {
+      renderStorageHealthBanner();
+      const msg = (ev && ev.detail && ev.detail.message) || '기기 저장 오류가 발생했어요! 백업 파일을 저장해 주세요';
+      showToast(msg);
     });
+    renderStorageHealthBanner();
 
     window.addEventListener('online', () => {
       const kid = activeKidId ? S.getKid(activeKidId) : null;

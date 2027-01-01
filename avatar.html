@@ -583,15 +583,16 @@
   ];
 
   const IS_EMBED = new URLSearchParams(location.search).get('embed') === '1' || window.parent !== window;
+  const PARENT_ORIGIN = (location.origin && location.origin !== 'null') ? location.origin : '*';
   let ACTIVE_KID_ID = null;
   let STORAGE_KEY = 'today_mission_avatar_studio_v32';
   function notifyCoinDelta(delta, note) {
     if (IS_EMBED && delta !== 0) {
-      try { window.parent.postMessage({ type: 'TM_COIN_DELTA', delta, note }, '*'); } catch (_) {}
+      try { window.parent.postMessage({ type: 'TM_COIN_DELTA', delta, note }, PARENT_ORIGIN); } catch (_) {}
     }
   }
   const defaultState = {
-    coins: (window.parent && window.parent !== window) ? 0 : 35,
+    coins: IS_EMBED ? 0 : 35,
     bondXp: 4,
     charStyle: 'sd',
     charId: 'sd_girl_street',
@@ -645,7 +646,7 @@
       const kidId = ACTIVE_KID_ID;
       _avatarSyncTimer = setTimeout(() => {
         try {
-          window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId, updatedAt: ts, avatarStateJson: snapshot }, '*');
+          window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId, updatedAt: ts, avatarStateJson: snapshot }, PARENT_ORIGIN);
         } catch (_) {}
       }, 600);
     }
@@ -1003,46 +1004,7 @@
     discoverReaction(zone);
     registerCombo(zone);
     saveState();
-    if (IS_EMBED) {
-    $('btnCelebrate').textContent = '🎉 합동 점프 피버! (오늘 탭에서 미션 코인 적립)';
-    window.addEventListener('message', (ev) => {
-      const d = ev.data;
-      if (!d || typeof d !== 'object') return;
-      if (d.type === 'TM_SYNC_KID') {
-        const nextKey = 'today_mission_avatar_studio_v32_' + String(d.kidId || 'default');
-        if (nextKey !== STORAGE_KEY) {
-          STORAGE_KEY = nextKey;
-          ACTIVE_KID_ID = d.kidId;
-          state = loadStateForKey(STORAGE_KEY);
-        }
-        if (d.avatarState && typeof d.avatarState === 'object') {
-          const remoteTs = Number(d.avatarState.updatedAt) || 0;
-          const localTs = Number(state.updatedAt) || 0;
-          if (remoteTs > localTs) {
-            _isApplyingRemote = true;
-            try {
-              state = Object.assign({}, defaultState, d.avatarState);
-              localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-            } catch (_) {}
-            finally { _isApplyingRemote = false; }
-          } else if (localTs > remoteTs && ACTIVE_KID_ID) {
-            try {
-              window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId: ACTIVE_KID_ID, updatedAt: localTs, avatarStateJson: JSON.stringify(state) }, '*');
-            } catch (_) {}
-          }
-        }
-        if (typeof d.coins === 'number') state.coins = d.coins;
-        _isApplyingRemote = true;
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
-        finally { _isApplyingRemote = false; }
-        renderUI();
-        if (d.kidName) showSpeech(`${d.kidName}의 비밀기지! 부위를 터치해봐 ✨`, 2400);
-      }
-    });
-    try { window.parent.postMessage({ type: 'TM_READY' }, '*'); } catch (_) {}
-  }
-
-  renderUI();
+    renderUI();
   }
 
   // ==================== ROOM PROPS (4 SLOTS) ====================
@@ -2230,6 +2192,56 @@
       showToast('📸 고화질 포토카드가 저장되었어요!');
     } catch (_) { showToast('이미지 저장 중 오류가 발생했어요.'); }
   });
+
+  // P1-5: Register parent<->iframe bridge once at top-level initialization with source/origin validation
+  if (IS_EMBED) {
+    const celebBtn = $('btnCelebrate');
+    if (celebBtn) celebBtn.textContent = '🎉 합동 점프 피버! (오늘 탭에서 미션 코인 적립)';
+    let _lastSyncedKidKey = '';
+    window.addEventListener('message', (ev) => {
+      if (window.parent && ev.source && ev.source !== window.parent) return;
+      if (location.origin && location.origin !== 'null' && ev.origin && ev.origin !== location.origin) return;
+      const d = ev.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.type === 'TM_SYNC_KID') {
+        const nextKey = 'today_mission_avatar_studio_v32_' + String(d.kidId || 'default');
+        const kidChanged = nextKey !== _lastSyncedKidKey;
+        if (nextKey !== STORAGE_KEY) {
+          STORAGE_KEY = nextKey;
+          ACTIVE_KID_ID = d.kidId;
+          state = loadStateForKey(STORAGE_KEY);
+        } else {
+          ACTIVE_KID_ID = d.kidId;
+        }
+        _lastSyncedKidKey = nextKey;
+        if (d.avatarState && typeof d.avatarState === 'object') {
+          const remoteTs = Number(d.avatarState.updatedAt) || 0;
+          const localTs = Number(state.updatedAt) || 0;
+          if (remoteTs > localTs) {
+            _isApplyingRemote = true;
+            try {
+              state = Object.assign({}, defaultState, d.avatarState);
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            } catch (_) {}
+            finally { _isApplyingRemote = false; }
+          } else if (localTs > remoteTs && ACTIVE_KID_ID) {
+            try {
+              window.parent.postMessage({ type: 'TM_AVATAR_STATE_SAVE', kidId: ACTIVE_KID_ID, updatedAt: localTs, avatarStateJson: JSON.stringify(state) }, PARENT_ORIGIN);
+            } catch (_) {}
+          }
+        }
+        if (typeof d.coins === 'number' && !Number.isNaN(d.coins)) {
+          state.coins = Math.max(0, Math.floor(d.coins));
+        }
+        _isApplyingRemote = true;
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
+        finally { _isApplyingRemote = false; }
+        renderUI();
+        if (kidChanged && d.kidName) showSpeech(`${d.kidName}의 비밀기지! 부위를 터치해봐 ✨`, 2400);
+      }
+    });
+    try { window.parent.postMessage({ type: 'TM_READY' }, PARENT_ORIGIN); } catch (_) {}
+  }
 
   renderUI();
   setTimeout(() => showSpeech('머리·볼·몸통·신발·펫을 직접 터치해봐! ✨', 3200), 400);
