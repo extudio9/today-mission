@@ -432,18 +432,96 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
   }
 
+  let _lastFocusedBeforeModal = null;
+  let _modalFocusTrapHandler = null;
+
+  function _getModalFocusableElements(container) {
+    if (!container || typeof container.querySelectorAll !== 'function') return [];
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(container.querySelectorAll(selector)).filter((el) => {
+      if (!el) return false;
+      if (el.hidden) return false;
+      if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+      return true;
+    });
+  }
+
   function openModal(html) {
     const backdrop = document.getElementById('modal-backdrop');
     const card = document.getElementById('modal-card');
     if (!backdrop || !card) return;
+    const prevActive = document.activeElement;
+    if (prevActive && (!card.contains || !card.contains(prevActive))) {
+      _lastFocusedBeforeModal = prevActive;
+    }
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    card.setAttribute('tabindex', '-1');
     card.innerHTML = html;
+    card.scrollTop = 0;
+    backdrop.scrollTop = 0;
     backdrop.classList.add('show');
+
+    const focusTarget = () => {
+      const focusables = _getModalFocusableElements(card);
+      const target = focusables.length > 0 ? focusables[0] : card;
+      if (target && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: false }); } catch (_) { try { target.focus(); } catch (__) {} }
+      }
+    };
+    focusTarget();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (backdrop.classList.contains('show') && document.activeElement && card.contains && !card.contains(document.activeElement)) {
+          focusTarget();
+        }
+      });
+    }
+
+    if (_modalFocusTrapHandler) {
+      document.removeEventListener('keydown', _modalFocusTrapHandler, true);
+    }
+    _modalFocusTrapHandler = (ev) => {
+      if (!backdrop.classList.contains('show')) return;
+      if (ev.key !== 'Tab') return;
+      const focusables = _getModalFocusableElements(card);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        if (typeof card.focus === 'function') card.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (!card.contains || !card.contains(active)) {
+        ev.preventDefault();
+        (ev.shiftKey ? last : first).focus();
+        return;
+      }
+      if (ev.shiftKey && (active === first || active === card)) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && active === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', _modalFocusTrapHandler, true);
   }
 
   function closeModal() {
     stopCelebration();
     const backdrop = document.getElementById('modal-backdrop');
     if (backdrop) backdrop.classList.remove('show');
+    if (_modalFocusTrapHandler) {
+      document.removeEventListener('keydown', _modalFocusTrapHandler, true);
+      _modalFocusTrapHandler = null;
+    }
+    const prev = _lastFocusedBeforeModal;
+    _lastFocusedBeforeModal = null;
+    if (prev && typeof prev.focus === 'function' && (!('isConnected' in prev) || prev.isConnected)) {
+      try { prev.focus(); } catch (_) {}
+    }
   }
 
   function applyKidTheme(kid) {
@@ -489,7 +567,7 @@
     }
   });
 
-  // P1 (v2.7.13): Validate and restore kid context safely (respects lockedHomeId, deleted kids, and hidden kids)
+  // P1 (v2.7.17): Validate and restore kid context safely (respects lockedHomeId, deleted kids, and hidden kids)
   function isKidAccessibleOnDevice(kidId) {
     if (!kidId) return null;
     const kid = S.getKid(kidId);
@@ -721,11 +799,28 @@
 
   // ---- 새 기기 연결 코드 불러오기 모달 ----
   function openPairImportModal() {
+    const existingPref = S.getLocalPref ? S.getLocalPref() : {};
+    const existingHomes = (S.getState && S.getState().home) ? S.getState().home.filter((h) => h && !h.is_demo && !String(h.id || '').startsWith('demo_')) : [];
+    const lockedHome = existingPref.lockedHomeId && S.getHome ? S.getHome(existingPref.lockedHomeId) : null;
+    const hasExistingConn = Boolean(lockedHome || existingHomes.length > 0);
+    const existingName = lockedHome ? lockedHome.name : (existingHomes[0] ? existingHomes[0].name : '기존 연결 가정');
+
     openModal(`
       <div style="text-align:left;">
         <h2 style="margin:0 0 6px;font-size:1.25rem;">🔗 기기 연결 코드 불러오기</h2>
         <p class="muted" style="margin:0 0 12px;">부모 기기의 <strong>S1 우리 집 설정</strong>에서 복사한 <strong>자녀 전용 기기 연결 코드</strong>(<code>TM2-...</code>)를 붙여넣으면 이 기기가 자녀 전용으로 연결돼요. (보호자 PIN·복구 정보는 포함되지 않으며, 부모 관리는 원 보호자 기기에서 진행합니다)</p>
+        ${hasExistingConn ? `
+          <div data-pair-existing-warning="true" style="margin:0 0 12px;padding:10px 12px;border-radius:12px;background:#FFFBEB;border:1.5px solid #FCD34D;color:#92400E;font-size:0.83rem;line-height:1.5;">
+            <strong>⚠️ 기존 연결 변경 확인</strong><br/>
+            이 기기에는 이미 <strong>${esc(existingName)}</strong> 연결 설정이 있어요. 새 연결 코드를 적용하면 이 기기의 연결 대상이 변경될 수 있어요.
+            <label style="display:flex;align-items:flex-start;gap:8px;margin-top:8px;cursor:pointer;font-weight:700;color:#78350F;">
+              <input type="checkbox" id="pair-replace-confirm" style="margin-top:3px;" />
+              <span>기존 연결 변경 내용을 확인했으며 새 연결 코드를 적용할게요</span>
+            </label>
+          </div>
+        ` : ''}
         <div class="field"><label>연결 코드</label><textarea class="textarea" id="pair-code-input" placeholder="TM2-... 코드를 여기에 붙여넣으세요"></textarea></div>
+        <div id="pair-code-err" style="font-size:0.82rem;color:#DC2626;min-height:18px;margin:-4px 0 8px;"></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
           <button type="button" class="btn btn-outline" id="pair-cancel">취소</button>
           <button type="button" class="btn btn-primary" id="pair-apply">불러오기</button>
@@ -734,7 +829,24 @@
     `);
     document.getElementById('pair-cancel').addEventListener('click', closeModal);
     document.getElementById('pair-apply').addEventListener('click', async () => {
+      const errBox = document.getElementById('pair-code-err');
+      if (errBox) errBox.textContent = '';
+      if (hasExistingConn) {
+        const chk = document.getElementById('pair-replace-confirm');
+        if (!chk || !chk.checked) {
+          const msg = '기존 연결 변경 확인 체크박스를 먼저 선택해 주세요.';
+          if (errBox) errBox.textContent = msg;
+          showToast(msg);
+          return;
+        }
+      }
       const code = document.getElementById('pair-code-input').value.trim();
+      if (!code) {
+        const msg = '연결 코드를 입력해 주세요. 부모 기기에서 TM2-... 코드를 복사해 붙여넣어 주세요.';
+        if (errBox) errBox.textContent = msg;
+        showToast(msg);
+        return;
+      }
       try {
         const home = S.applyPairCode(code);
         closeModal();
@@ -744,7 +856,13 @@
         }
         renderK0();
       } catch (err) {
-        showToast(err && err.message ? err.message : '연결 코드를 읽지 못했어요');
+        const rawMsg = err && err.message ? String(err.message) : '';
+        const isInternal = /SyntaxError|DOMException|atob|JSON|Unexpected|InvalidCharacterError/i.test(rawMsg);
+        const friendly = (!rawMsg || isInternal)
+          ? '연결 코드가 손상되었거나 올바르지 않아요. 부모 기기에서 연결 코드를 다시 복사해 정확히 입력해 주세요.'
+          : rawMsg;
+        if (errBox) errBox.textContent = friendly;
+        showToast(friendly);
       }
     });
   }
@@ -878,6 +996,11 @@
 
     const cardsHtml = cards.map((card) => {
       const flipped = card.flipped || card.status !== 'planned';
+      const linkedMission = S.getState().mission.find((m) => m.id === card.mission_id);
+      const isOptionalMission = (card.required === false) || (linkedMission && linkedMission.required === false);
+      const optionalBadgeHtml = isOptionalMission
+        ? `<span class="badge" data-badge-optional="1" style="margin-left:6px;background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;font-size:0.72rem;padding:2px 7px;vertical-align:middle;">선택</span>`
+        : '';
       const statusText =
         card.status === 'done' ? '끝남' :
         card.status === 'pending_review' ? `부모 확인 대기 ⏳ (${formatFocusDuration(card.elapsed_sec || 0)})` :
@@ -892,27 +1015,38 @@
       return `
         <div class="flip-card ${flipped ? 'flipped' : ''} ${esc(card.status)}" data-card-id="${esc(card.id)}">
           <div class="flip-card-inner">
-            <div class="flip-face flip-back" data-action="flip" data-card-id="${esc(card.id)}">
-              <div class="q-mark">?</div>
-              <div class="q-hint">눌러서 뒤집기</div>
-            </div>
-            <div class="flip-face flip-front">
+            ${!flipped
+              ? `<button type="button" class="flip-face flip-back" data-action="flip" data-card-id="${esc(card.id)}" aria-label="오늘의 카드 뒤집기" style="border:none;width:100%;font:inherit;cursor:pointer;">
+                   <div class="q-mark">?</div>
+                   <div class="q-hint">눌러서 뒤집기</div>
+                 </button>`
+              : `<div class="flip-face flip-back" aria-hidden="true">
+                   <div class="q-mark">?</div>
+                   <div class="q-hint">눌러서 뒤집기</div>
+                 </div>`
+            }
+            <div class="flip-face flip-front" ${!flipped ? 'aria-hidden="true"' : ''}>
               <div class="card-info">
-                <div class="card-title">${esc(card.title)}</div>
+                <div class="card-title">${esc(card.title)}${optionalBadgeHtml}</div>
                 <div class="card-detail">${esc(card.detail || `${card.minutes}분 블록`)}</div>
                 <span class="card-status-chip ${esc(card.status)}">${esc(statusText)}</span>
               </div>
               <div>
-                ${card.status === 'done'
-                  ? `<span style="font-size:1.6rem;">✅</span>`
-                  : card.status === 'pending_review'
-                    ? `<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">
-                         <button type="button" class="btn btn-ok btn-sm" data-action="spot-approve" data-card-id="${esc(card.id)}">🔐 부모 확인</button>
-                         <button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:0.75rem;" data-action="notify-parent" data-card-id="${esc(card.id)}">📲 알림 보내기</button>
-                       </div>`
-                    : card.status === 'skipped'
-                      ? `<span class="muted">다음에</span>`
-                      : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속하기' : '시작하기'}</button>`
+                ${!flipped
+                  ? ''
+                  : (card.status === 'done'
+                    ? `<span style="font-size:1.6rem;">✅</span>`
+                    : card.status === 'pending_review'
+                      ? `<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">
+                           <button type="button" class="btn btn-ok btn-sm" data-action="spot-approve" data-card-id="${esc(card.id)}">🔐 부모 확인</button>
+                           <button type="button" class="btn btn-outline btn-sm" style="padding:4px 8px;font-size:0.75rem;" data-action="notify-parent" data-card-id="${esc(card.id)}">📲 알림 보내기</button>
+                         </div>`
+                      : card.status === 'skipped'
+                        ? `<div style="display:flex;flex-direction:column;gap:5px;align-items:flex-end;">
+                             <span class="muted" style="font-size:0.78rem;">다음에</span>
+                             <button type="button" class="btn btn-outline btn-sm" data-action="reopen-skipped" data-card-id="${esc(card.id)}" style="padding:4px 9px;font-size:0.76rem;">다시 도전</button>
+                           </div>`
+                        : `<button type="button" class="btn btn-primary btn-sm" data-action="start" data-card-id="${esc(card.id)}">${card.status === 'running' ? '계속하기' : '시작하기'}</button>`)
                 }
               </div>
             </div>
@@ -998,11 +1132,42 @@
     `;
 
     el.querySelectorAll('[data-action="flip"]').forEach((face) => {
-      face.addEventListener('click', () => { S.updateCard(face.dataset.cardId, { flipped: true }); renderK1(); });
+      const doFlip = () => {
+        pendingK1FocusCardId = face.dataset.cardId;
+        S.updateCard(face.dataset.cardId, { flipped: true });
+        renderK1();
+      };
+      face.addEventListener('click', doFlip);
+      face.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          doFlip();
+        }
+      });
     });
     el.querySelectorAll('[data-action="start"]').forEach((btn) => {
       btn.addEventListener('click', () => startCardTimer(btn.dataset.cardId));
     });
+    el.querySelectorAll('[data-action="reopen-skipped"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const res = S.reopenSkippedCard(btn.dataset.cardId);
+        if (res && res.ok) {
+          pendingK1FocusCardId = btn.dataset.cardId;
+          showToast('다시 도전할 수 있게 카드를 열어두었어요!');
+          renderK1();
+        } else {
+          showToast('오늘 쉬기로 한 카드만 다시 열 수 있어요');
+        }
+      });
+    });
+    if (pendingK1FocusCardId) {
+      const focusTargetId = pendingK1FocusCardId;
+      pendingK1FocusCardId = null;
+      const startBtnToFocus = el.querySelector(`[data-action="start"][data-card-id="${focusTargetId}"]`);
+      if (startBtnToFocus && typeof startBtnToFocus.focus === 'function') {
+        try { startBtnToFocus.focus(); } catch (_) {}
+      }
+    }
     el.querySelectorAll('[data-action="spot-approve"]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const c = S.getState().day_card.find((x) => x.id === btn.dataset.cardId);
@@ -1508,6 +1673,9 @@
   }
 
   let s90ShopFilter = 'all';
+  let classicShopCategory = 'hats';
+  let pendingMarketFocus = null;
+  let pendingK1FocusCardId = null;
 
   function renderSeason90BoardInK4(kid) {
     const root = document.getElementById('k4-season90-root');
@@ -1776,25 +1944,20 @@
           }, targetOrigin);
         } catch (_) {}
       }
+    } else if (d.type === 'TM_OPEN_MARKET_ITEM') {
+      pendingMarketFocus = {
+        section: String(d.section || 'classic'),
+        category: String(d.category || 'hats'),
+        itemId: String(d.itemId || ''),
+        gacha: Boolean(d.gacha)
+      };
+      if (pendingMarketFocus.category) classicShopCategory = pendingMarketFocus.category;
+      navigate('k5');
     } else if (d.type === 'TM_COIN_DELTA' && activeKidId) {
-      const kid = S.getKid(activeKidId);
-      if (!kid) return;
-      const delta = Math.trunc(Number(d.delta || 0));
-      if (!delta) return;
-      if (delta < 0) {
-        const res = S.spendLegacyAvatarCoin(kid.id, -delta, d.note || '아바타 비밀기지');
-        if (!res || !res.ok) {
-          showToast((res && res.message) || '보유 코인이 부족하거나 사용할 수 없어요');
-          postKidToAvatarFrame();
-          return;
-        }
-      } else {
-        // P1 (v2.7.5): Block arbitrary positive coin grants from avatar iframe (coins only via mission/parent flows)
-        postKidToAvatarFrame();
-        return;
-      }
-      renderTopbar();
+      // v2.7.17 (Pillar A): Block ALL coin spend/grant from Avatar Studio iframe — Market (#/k5) is the sole payment path
+      showToast('꾸미기 아이템 구매와 뽑기는 마켓(#/k5)에서만 진행할 수 있어요');
       postKidToAvatarFrame();
+      return;
     }
   });
 
@@ -1812,18 +1975,13 @@
     const usedCap = S.getWeeklyRewardRequestCount(kid.id);
     const cap = Number(wk.weekly_reward_cap) || 2;
 
+    const k5ConnHtml = renderK5ConnectionStatusHtml(home.id);
     if (!marketOpen) {
-      el.innerHTML = `
-        <div class="panel market-lock-card">
-          <div class="market-lock-icon">🛍️</div>
-          <h2 style="margin:0 0 8px;">가족 보상 마켓은 토요일에 열려</h2>
-          <p class="muted" style="margin:0 0 10px;">지금 모아둔 내 코인 <strong class="tabular">${myBalance}개</strong> · 아래 <strong>90일 아바타 상점</strong>은 평일에도 상시 이용할 수 있어요!</p>
-          <button type="button" class="btn btn-soft" id="btn-back-today">오늘 카드로 가기</button>
-        </div>
-        <div id="k5-season90-shop"></div>
-      `;
+      el.innerHTML = `${k5ConnHtml}<div class="panel market-lock-card"><div class="market-lock-icon">🛍️</div><h2 style="margin:0 0 8px;">가족 보상 마켓은 토요일에 열려</h2><p class="muted" style="margin:0 0 10px;">내 코인 <strong class="tabular">${myBalance}C</strong> · 아래 <strong>90일·클래식 상점</strong>은 평일에도 상시 이용!</p><button type="button" class="btn btn-soft" id="btn-back-today">오늘 카드로 가기</button></div><div id="k5-season90-shop"></div><div id="k5-classic-shop"></div>`;
       document.getElementById('btn-back-today').addEventListener('click', () => navigate('k1'));
       renderSeason90ShopInK5(kid);
+      renderClassicStudioShopInK5(kid);
+      bindK5JumpButtons();
       return;
     }
 
@@ -1836,7 +1994,17 @@
     const cardsHtml = items.map((r) => {
       const canReq = r.status === 'open' && availableBalance >= Number(r.price) && usedCap < cap;
       let actionHtml = '';
-      if (r.status === 'requested' && r.requested_by === kid.id) actionHtml = `<span class="badge warn">승인 대기 중</span>`;
+      if (r.status === 'requested' && r.requested_by === kid.id) {
+        const syncedHome = S.canSync(home.id);
+        const pendingSync = syncedHome && typeof S.isRewardSyncPending === 'function' && S.isRewardSyncPending(home.id, r.id);
+        if (syncedHome && pendingSync) {
+          actionHtml = `<span class="badge warn" data-reward-delivery="offline_queued" title="온라인 복귀 시 부모 기기로 1건 자동 전송됩니다">📦 기기 저장 · 전송 대기</span>`;
+        } else if (syncedHome) {
+          actionHtml = `<span class="badge ok" data-reward-delivery="parent_received">📨 부모 수신 · 승인 대기</span>`;
+        } else {
+          actionHtml = `<span class="badge warn" data-reward-delivery="local_only">💾 기기 저장 · 부모 확인 대기</span>`;
+        }
+      }
       else if (r.status === 'approved' && r.requested_by === kid.id) actionHtml = `<span class="badge ok">승인됨</span>`;
       else if (r.status !== 'open') actionHtml = `<span class="badge">진행 중</span>`;
       else actionHtml = `<button type="button" class="btn btn-primary btn-sm" data-req-id="${esc(r.id)}" ${canReq ? '' : 'disabled style="opacity:0.45"'}>신청</button>`;
@@ -1853,6 +2021,7 @@
     }).join('');
 
     el.innerHTML = `
+      ${k5ConnHtml}
       <div class="panel" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
         <div>
           <div style="font-weight:900;font-size:1.15rem;">${esc(home.name)} 토요일 마켓</div>
@@ -1877,11 +2046,23 @@
           </div>
         `);
         document.getElementById('req-cancel').addEventListener('click', closeModal);
-        document.getElementById('req-confirm').addEventListener('click', () => {
+        const reqConfirmBtn = document.getElementById('req-confirm');
+        reqConfirmBtn.addEventListener('click', () => {
+          if (reqConfirmBtn.disabled) return;
+          reqConfirmBtn.disabled = true;
           const res = S.requestReward(reward.id, kid.id);
           closeModal();
-          if (res.ok) showToast('신청이 들어갔어');
-          else showToast(res.reason || '신청할 수 없어');
+          if (res.ok) {
+            if (res.deliveryState === 'offline_queued') {
+              showToast('기기에 저장되었어요(전송 대기). 온라인 복귀 시 부모 기기로 1건만 자동 전송돼요');
+            } else if (res.deliveryState === 'syncing') {
+              showToast('부모 기기로 신청을 전송했어요. 동기화 완료 시 부모 수신으로 표시돼요');
+            } else {
+              showToast('기기에 신청이 저장되었어요. 부모 화면에서 확인해 주세요');
+            }
+          } else {
+            showToast(res.reason || '신청할 수 없어');
+          }
           renderK5();
         });
       });
@@ -1893,7 +2074,250 @@
       s90Root.id = 'k5-season90-shop';
       document.getElementById('screen-k5').appendChild(s90Root);
     }
+    let classicRoot = document.getElementById('k5-classic-shop');
+    if (!classicRoot) {
+      classicRoot = document.createElement('div');
+      classicRoot.id = 'k5-classic-shop';
+      document.getElementById('screen-k5').appendChild(classicRoot);
+    }
     renderSeason90ShopInK5(kid);
+    renderClassicStudioShopInK5(kid);
+    bindK5JumpButtons();
+  }
+
+  function bindK5JumpButtons() {
+    const jumpTo = (sectionId, headingId) => {
+      const target = document.getElementById(headingId) || document.getElementById(sectionId);
+      if (!target) return;
+      try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_) {
+        try { target.scrollIntoView(); } catch (_) {}
+      }
+      try { target.focus({ preventScroll: true }); } catch (_) {
+        try { target.focus(); } catch (_) {}
+      }
+    };
+    const btnS90 = document.getElementById('btn-jump-s90-shop');
+    if (btnS90) btnS90.addEventListener('click', () => jumpTo('k5-season90-shop', 'k5-s90-shop-heading'));
+    const btnClassic = document.getElementById('btn-jump-classic-shop');
+    if (btnClassic) btnClassic.addEventListener('click', () => jumpTo('k5-classic-shop', 'k5-classic-shop-heading'));
+  }
+
+  function renderK5ConnectionStatusHtml(homeId) {
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    const isSynced = S.canSync(homeId);
+    const qCount = typeof S.getQueueCount === 'function' ? S.getQueueCount(homeId) : 0;
+    const saveBadge = `<span class="badge ok" data-k5-status="local-save">💾 기기 저장 정상</span>`;
+    const syncBadge = isSynced
+      ? (isOnline
+          ? (qCount > 0 ? `<span class="badge warn" data-k5-status="sync-pending">⏳ 동기화 대기 ${qCount}건</span>` : `<span class="badge ok" data-k5-status="sync-ok">☁️ 시트 동기화 연결</span>`)
+          : `<span class="badge warn" data-k5-status="sync-pending">📡 오프라인 · 동기화 대기${qCount > 0 ? ` (${qCount}건)` : ''}</span>`)
+      : `<span class="badge" data-k5-status="local-only">${isOnline ? '📱 이 기기 전용' : '📡 오프라인 · 기기 저장'}</span>`;
+    const payBadge = isSynced
+      ? `<span class="badge warn" data-k5-status="purchase-restricted">🔒 구매 제한 (동기화 가정)</span>`
+      : `<span class="badge ok" data-k5-status="purchase-open">🛍️ 유료 구매 가능</span>`;
+    const desc = isSynced
+      ? (isOnline
+          ? '동기화 가정은 다기기 충돌 방지를 위해 유료 구매가 제한되며, 무료 성장판·보유 아이템 착용·미리보기는 정상 이용할 수 있어요.'
+          : '현재 오프라인 상태예요. 보유 아이템 착용과 변경은 기기 저장 후 동기화 대기 상태로 보관되며, 동기화 가정 유료 구매는 제한됩니다.')
+      : (isOnline
+          ? '이 기기에 안전하게 저장되며, 90일 상점과 클래식 스튜디오 상점 모두 바로 구매할 수 있어요.'
+          : '현재 오프라인 상태예요. 구매와 착용 내역은 이 기기에 안전하게 기기 저장됩니다.');
+    return `
+      <div class="panel" id="k5-conn-status" data-online="${isOnline ? '1' : '0'}" data-synced="${isSynced ? '1' : '0'}" style="margin-bottom:12px;padding:10px 12px;background:${isOnline ? '#F8FAFC' : '#FFFBEB'};border:1px solid ${isOnline ? '#E2E8F0' : '#FCD34D'};">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:4px;">
+          ${saveBadge}
+          ${syncBadge}
+          ${payBadge}
+        </div>
+        <div class="muted" style="font-size:0.78rem;line-height:1.45;">${esc(desc)}</div>
+        <div id="k5-shop-jump-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+          <button type="button" class="btn btn-outline btn-sm" id="btn-jump-s90-shop" style="min-height:36px;padding:6px 10px;font-size:0.78rem;">🛍️ 90일 상점</button>
+          <button type="button" class="btn btn-soft btn-sm" id="btn-jump-classic-shop" style="min-height:36px;padding:6px 10px;font-size:0.78rem;">🎨 클래식 스튜디오 바로가기</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderClassicStudioShopInK5(kid) {
+    const root = document.getElementById('k5-classic-shop');
+    if (!root || !kid || typeof S.getClassicStudioCatalog !== 'function') return;
+    const catMap = S.getClassicStudioCatalog();
+    const av = S.getKidClassicStudioState(kid.id);
+    const spendable = S.getCoinBalance(kid.id);
+    const isSynced = S.canSync(kid.home_id);
+    const tabs = [
+      { id: 'hats', label: '옷·장식', ownedKey: 'ownedHats', equipKey: 'hatId' },
+      { id: 'filters', label: '필터', ownedKey: 'ownedFilters', equipKey: 'filterId' },
+      { id: 'auras', label: '오라', ownedKey: 'ownedAuras', equipKey: 'auraId' },
+      { id: 'rooms', label: '비밀기지 배경', ownedKey: 'ownedRooms', equipKey: 'roomId' },
+      { id: 'props', label: '비밀기지 소품', ownedKey: 'ownedProps', equipKey: 'placedProps', isMulti: true },
+      { id: 'pets', label: '펫', ownedKey: 'ownedPets', equipKey: 'petId' },
+      { id: 'gacha', label: '🎁 뽑기 (10C)' }
+    ];
+    if (!tabs.some((t) => t.id === classicShopCategory)) classicShopCategory = 'hats';
+    const curTab = tabs.find((t) => t.id === classicShopCategory) || tabs[0];
+    const focusInfo = pendingMarketFocus && pendingMarketFocus.section === 'classic' ? pendingMarketFocus : null;
+    if (focusInfo) pendingMarketFocus = null;
+
+    let bodyHtml = '';
+    if (classicShopCategory === 'gacha') {
+      const unownedCount = ['hats', 'filters', 'props', 'auras', 'pets'].reduce((sum, cKey) => {
+        const metaTab = tabs.find((t) => t.id === cKey);
+        const ownedArr = av[metaTab.ownedKey] || [];
+        return sum + (catMap[cKey] || []).filter((x) => !ownedArr.includes(x.id)).length;
+      }, 0);
+      const canGacha = !isSynced && unownedCount > 0 && spendable >= 10;
+      bodyHtml = `
+        <div style="padding:14px;border-radius:14px;background:linear-gradient(135deg,#EEF2FF,#F8FAFC);border:1px solid #C7D2FE;text-align:center;">
+          <div style="font-size:2rem;margin-bottom:6px;">🎁</div>
+          <div style="font-weight:900;font-size:1rem;margin-bottom:4px;">클래식 스튜디오 미스터리 뽑기</div>
+          <div class="muted" style="font-size:0.82rem;margin-bottom:10px;">
+            아직 없는 옷·장식, 필터, 오라, 소품, 펫 중 1개를 랜덤으로 뽑아 바로 착용해요! (남은 미보유 ${unownedCount}종 · 1회 10C)
+          </div>
+          ${isSynced ? `<div class="s90-notice" style="text-align:left;margin-bottom:10px;">🔒 동기화 연결 가정에서는 유료 뽑기 결제가 제한됩니다.</div>` : ''}
+          <button type="button" class="btn btn-primary" id="btn-k5-classic-gacha" ${canGacha ? '' : 'disabled'}>
+            ${isSynced ? '동기화 가정 구매 제한' : (unownedCount === 0 ? '🏆 모든 아이템 수집 완료!' : (spendable >= 10 ? '🎁 10C로 뽑기' : `${10 - spendable}C 부족`))}
+          </button>
+        </div>
+      `;
+    } else {
+      const items = catMap[classicShopCategory] || [];
+      const ownedArr = av[curTab.ownedKey] || [];
+      bodyHtml = `
+        <div class="s90-grid">
+          ${items.map((it) => {
+            const owned = ownedArr.includes(it.id);
+            const equipped = curTab.isMulti ? (av.placedProps || []).includes(it.id) : (av[curTab.equipKey] === it.id);
+            const isHighlighted = Boolean(focusInfo && focusInfo.category === classicShopCategory && focusInfo.itemId === it.id);
+            const thumbHtml = it.asset
+              ? `<img src="./${esc(it.asset)}" alt="${esc(it.name)}" />`
+              : `<div style="width:64px;height:64px;margin:0 auto 6px;border-radius:14px;background:#F1F5F9;display:flex;align-items:center;justify-content:center;font-size:2rem;">${esc(it.ico || '✨')}</div>`;
+            return `
+              <div class="s90-item ${owned ? 'owned' : ''} ${equipped ? 'equipped' : ''}" data-classic-card="${esc(it.id)}" style="${isHighlighted ? 'outline:2.5px solid #4F46E5;background:#EEF2FF;' : ''}">
+                ${thumbHtml}
+                <div class="s90-item-name">${esc(it.name)}</div>
+                <div class="s90-item-meta">${it.price <= 0 ? '기본 제공' : `${it.price}C`} · ${esc(curTab.label)}</div>
+                <div class="s90-item-actions">
+                  ${owned
+                    ? `<button type="button" class="btn ${equipped ? 'btn-outline' : 'btn-primary'} btn-sm" data-classic-equip="${esc(it.id)}" data-classic-cat="${esc(classicShopCategory)}">${equipped ? (curTab.isMulti ? '빼기' : '착용 중') : (curTab.isMulti ? '배치' : '착용')}</button>`
+                    : `<button type="button" class="btn btn-dark btn-sm" data-classic-buy="${esc(it.id)}" data-classic-cat="${esc(classicShopCategory)}">${isSynced ? '제한됨' : `${it.price}C 구매`}</button>`}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    root.innerHTML = `
+      <div class="s90-card" style="margin-top:14px;">
+        <div class="s90-head">
+          <h3 class="s90-title" id="k5-classic-shop-heading" tabindex="-1">🎨 클래식 스튜디오 상점 (옷·필터·오라·배경·소품·펫·뽑기)</h3>
+          <span class="badge ok tabular">사용 가능 ${spendable}C</span>
+        </div>
+        <p class="muted" style="margin:0 0 10px;font-size:0.8rem;">
+          아바타 기지(#/k6)에서는 미리보기와 보유 아이템 착용만 진행하며, 모든 유료 구매와 뽑기는 이곳 마켓(#/k5)에서 안전하게 결제돼요.
+        </p>
+        <div class="s90-tabs">
+          ${tabs.map((t) => `<button type="button" class="s90-tab ${classicShopCategory === t.id ? 'active' : ''}" data-classic-tab="${esc(t.id)}">${esc(t.label)}</button>`).join('')}
+        </div>
+        ${bodyHtml}
+      </div>
+    `;
+
+    root.querySelectorAll('[data-classic-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        classicShopCategory = btn.getAttribute('data-classic-tab');
+        renderClassicStudioShopInK5(kid);
+      });
+    });
+    root.querySelectorAll('[data-classic-equip]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const res = S.equipClassicStudioItem(kid.id, btn.getAttribute('data-classic-cat'), btn.getAttribute('data-classic-equip'));
+        if (res && res.ok) {
+          showToast(`✨ '${res.item.name}' 적용 완료!`);
+          renderClassicStudioShopInK5(kid);
+          postKidToAvatarFrame();
+        } else {
+          showToast((res && res.message) || '적용할 수 없었어요');
+        }
+      });
+    });
+    const openClassicBuyModal = (cat, itemId) => {
+      const item = (catMap[cat] || []).find((x) => x.id === itemId);
+      if (!item) return;
+      const curSpendable = S.getCoinBalance(kid.id);
+      const canBuy = !isSynced && curSpendable >= item.price;
+      const reqId = `req_classic_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let submitted = false;
+      openModal(`
+        <div style="text-align:center;">
+          ${item.asset ? `<img src="./${esc(item.asset)}" alt="${esc(item.name)}" style="width:140px;height:140px;object-fit:contain;margin:0 auto 10px;display:block;border-radius:16px;background:#F8FAFC;padding:6px;border:1px solid #E2E8F0;" />` : `<div style="font-size:3rem;margin-bottom:8px;">${esc(item.ico || '✨')}</div>`}
+          <h2 style="margin:0 0 6px;">${esc(item.name)}</h2>
+          <p class="muted" style="margin:0 0 10px;">가격 <strong>${item.price}C</strong> · 사용 가능 잔액 <strong>${curSpendable}C</strong></p>
+          ${isSynced ? `<div class="s90-notice" style="text-align:left;margin-bottom:10px;">🔒 동기화 연결 가정에서는 유료 구매가 제한됩니다. 보유 아이템 착용과 미리보기는 그대로 이용할 수 있어요.</div>` : ''}
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
+            <button type="button" class="btn btn-outline" id="classic-buy-cancel">취소</button>
+            <button type="button" class="btn btn-primary" id="classic-buy-confirm" ${canBuy ? '' : 'disabled'}>${isSynced ? '구매 제한됨' : (curSpendable >= item.price ? `${item.price}C로 구매` : `${item.price - curSpendable}C 부족`)}</button>
+          </div>
+        </div>
+      `);
+      document.getElementById('classic-buy-cancel').addEventListener('click', closeModal);
+      document.getElementById('classic-buy-confirm').addEventListener('click', () => {
+        if (submitted) return;
+        submitted = true;
+        const res = S.purchaseClassicStudioItem(kid.id, cat, item.id, { autoEquip: true, requestId: reqId });
+        closeModal();
+        if (res && res.ok) {
+          postKidToAvatarFrame();
+          showToast(`🎉 '${item.name}' 구매 및 착용 완료!`);
+          renderK5();
+        } else {
+          showToast((res && res.message) || '구매를 완료할 수 없었어요');
+        }
+      });
+    };
+    root.querySelectorAll('[data-classic-buy]').forEach((btn) => {
+      btn.addEventListener('click', () => openClassicBuyModal(btn.getAttribute('data-classic-cat'), btn.getAttribute('data-classic-buy')));
+    });
+    const gachaBtn = document.getElementById('btn-k5-classic-gacha');
+    if (gachaBtn) {
+      gachaBtn.addEventListener('click', () => {
+        const reqId = `req_gacha_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        let submitted = false;
+        openModal(`
+          <div style="text-align:center;">
+            <div style="font-size:2.6rem;margin-bottom:6px;">🎁</div>
+            <h2 style="margin:0 0 6px;">클래식 미스터리 뽑기</h2>
+            <p class="muted" style="margin:0 0 12px;">10C로 미보유 꾸미기 아이템 또는 펫 1개를 뽑을까요?</p>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <button type="button" class="btn btn-outline" id="classic-gacha-cancel">취소</button>
+              <button type="button" class="btn btn-primary" id="classic-gacha-confirm">10C로 뽑기</button>
+            </div>
+          </div>
+        `);
+        document.getElementById('classic-gacha-cancel').addEventListener('click', closeModal);
+        document.getElementById('classic-gacha-confirm').addEventListener('click', () => {
+          if (submitted) return;
+          submitted = true;
+          const res = S.rollClassicStudioGacha(kid.id, { requestId: reqId });
+          closeModal();
+          if (res && res.ok) {
+            postKidToAvatarFrame();
+            showToast(`🎁 대박! '${res.item.name}' 획득 & 바로 착용!`);
+            renderK5();
+          } else {
+            showToast((res && res.message) || '뽑기를 완료할 수 없었어요');
+          }
+        });
+      });
+    }
+    if (focusInfo && focusInfo.itemId && classicShopCategory !== 'gacha') {
+      const targetCard = root.querySelector(`[data-classic-card="${focusInfo.itemId}"]`);
+      if (targetCard && typeof targetCard.scrollIntoView === 'function') {
+        try { targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+      }
+    }
   }
 
   function renderSeason90ShopInK5(kid) {
@@ -1926,7 +2350,7 @@
     root.innerHTML = `
       <div class="s90-card">
         <div class="s90-head">
-          <h3 class="s90-title">${isSynced ? '🛍️ 90일 아바타 상점 (동기화 가정: 유료 구매 보류 · 무료 보상 이용)' : '🛍️ 90일 아바타 상점 (상시 구매)'}</h3>
+          <h3 class="s90-title" id="k5-s90-shop-heading" tabindex="-1">${isSynced ? '🛍️ 90일 아바타 상점 (동기화 가정: 유료 구매 보류 · 무료 보상 이용)' : '🛍️ 90일 아바타 상점 (상시 구매)'}</h3>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <span class="badge ok tabular">사용 가능 ${spendable}C</span>
             ${pendingCoins > 0 ? `<span class="badge warn tabular">확인 대기 ${pendingCoins}C</span>` : ''}
@@ -2033,9 +2457,13 @@
           sendAvatarSeason90Preview('', '', '', true);
           closeModal();
         });
+        const s90ReqId = `req_s90_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        let s90Submitted = false;
         document.getElementById('s90-buy-confirm').addEventListener('click', () => {
+          if (s90Submitted) return;
+          s90Submitted = true;
           sendAvatarSeason90Preview('', '', '', true);
-          const res = S.purchaseSeason90Item(kid.id, item.sku, { autoEquip: true });
+          const res = S.purchaseSeason90Item(kid.id, item.sku, { autoEquip: true, requestId: s90ReqId });
           closeModal();
           if (res.ok) postKidToAvatarFrame();
           if (res.ok) {
@@ -2505,6 +2933,7 @@
 
         <div class="panel" style="display:flex;flex-direction:column;justify-content:center;gap:10px;">
           <button type="button" class="btn btn-dark btn-full" id="btn-p1-review">토요일 리뷰 시작 (30분)</button>
+          <div class="muted" style="font-size:0.76rem;line-height:1.4;margin-top:-4px;">주간 돌아보기·보상 정산·다음 주 목표를 함께 진행해요. 빠른 단계 조정(그대로/가볍게/올리기)은 아래 자녀별 카드에서 바로 예약할 수 있어요.</div>
           <button type="button" class="btn btn-outline btn-full" id="btn-p1-market">우리 집 마켓 승인 ${pendingRewards}건</button>
           <button type="button" class="btn btn-outline btn-full" id="btn-p1-p2">자녀 추가 · 미션 · 친구 관리</button>
           <div style="padding:9px 12px;border-radius:12px;background:#F8FAFC;border:1px solid #E2E8F0;">
@@ -2573,6 +3002,10 @@
                     <div class="muted" style="font-size:0.78rem;">${rep.isProvisional ? `⏳ 진행 중 잠정(남은 예정일 ${rep.remainingScheduledDays}일) · ` : ''}${rep.pendingCount > 0 ? `확인 대기 ${rep.pendingCount}건 있음` : '예외 승인 없음'} · 추천 조정: <strong>${esc(rep.recommendationLabel || rep.recommendation)}</strong>${rep.pendingAdjustment ? ` · 🗓️ 다음 주(${esc(rep.pendingAdjustment.effectiveWeekStart)}) '${esc(rep.pendingAdjustment.choice)}' 예약됨` : ''}</div>
                   </div>
                   <span class="badge ${rep.hasException ? 'warn' : 'ok'}">${esc(rep.recommendationLabel || rep.recommendation)}</span>
+                </div>
+                <div class="muted" style="font-size:0.76rem;margin-bottom:6px;">
+                  빠른 다음 주 단계 조정 · 대상: <strong>${esc(k.name)}</strong> · 적용 시점: <strong>다음 주 월요일</strong> (이번 주 진행 유지)
+                  ${rep.pendingAdjustment ? ` · <strong style="color:#1D4ED8;">예약됨: ${esc(rep.pendingAdjustment.choice || '')} (${esc(rep.pendingAdjustment.effectiveWeekStart || '다음 주')})</strong>` : ''}
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   ${rep.options.map((opt) => `<button type="button" class="btn ${opt === rep.recommendation ? 'btn-primary' : 'btn-outline'} btn-sm" data-weekly-adj-kid="${esc(k.id)}" data-weekly-adj-choice="${esc(opt)}">${esc(opt)}</button>`).join('')}
@@ -3348,13 +3781,40 @@
       showToast(e.target.checked ? '우리 집 마켓 임시 열림을 켰어요' : '토요일에만 열리도록 돌아왔어요');
     });
     el.querySelectorAll('[data-approve]').forEach((b) => {
-      b.addEventListener('click', () => { const res = S.approveReward(b.dataset.approve, home.id); if (res && res.ok === false) { showToast(res.reason || '코인이 부족해요'); return; } showToast('승인하고 코인 사용(spend) 행을 기록했어요'); renderP3(); });
+      b.addEventListener('click', () => {
+        const res = S.approveReward(b.dataset.approve, home.id);
+        if (!res || res.ok === false) {
+          showToast((res && res.reason) || '승인을 저장하지 못했어요. 다시 시도해 주세요.');
+          renderP3();
+          return;
+        }
+        showToast('승인하고 코인 사용(spend) 행을 기록했어요');
+        renderP3();
+      });
     });
     el.querySelectorAll('[data-hold]').forEach((b) => {
-      b.addEventListener('click', () => { S.holdReward(b.dataset.hold, home.id); showToast('보류하고 다시 열린 상태로 돌렸어요'); renderP3(); });
+      b.addEventListener('click', () => {
+        const res = S.holdReward(b.dataset.hold, home.id);
+        if (!res || res.ok === false) {
+          showToast((res && res.reason) || '반려(보류)를 저장하지 못했어요. 다시 시도해 주세요.');
+          renderP3();
+          return;
+        }
+        showToast('보류하고 다시 열린 상태로 돌렸어요');
+        renderP3();
+      });
     });
     el.querySelectorAll('[data-reset-r]').forEach((b) => {
-      b.addEventListener('click', () => { S.resetRewardForNextWeek(b.dataset.resetR, home.id); showToast('다음 주 마켓에 다시 열었어요'); renderP3(); });
+      b.addEventListener('click', () => {
+        const res = S.resetRewardForNextWeek(b.dataset.resetR, home.id);
+        if (!res || res.ok === false) {
+          showToast((res && res.reason) || '다음 주 재오픈을 저장하지 못했어요. 다시 시도해 주세요.');
+          renderP3();
+          return;
+        }
+        showToast('다음 주 마켓에 다시 열었어요');
+        renderP3();
+      });
     });
     el.querySelectorAll('[data-edit-r]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -3582,7 +4042,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.7.13</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.7.18</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -3829,9 +4289,22 @@
           ? '비활성화된 동일 템플릿 재활성화 (중복 생성 안 함)'
           : (act === 'conflict_same_title' ? '같은 제목 미션 발견 (자동 덮어쓰기 안 함)' : '새 미션으로 추가'));
       const badgeLabel = (act) => act === 'update_same_template' ? '갱신' : (act === 'reactivate_same_template' ? '재활성화' : '신규');
+      const tk = pv.todayKeptSummary || { cardCount: 0, totalMinutes: 0 };
+      const ndKeep = pv.nextDayKeepExisting || { totalCards: pv.items.length, totalMinutes: 0, requiredCount: 0, optionalCount: 0 };
+      const ndSwitch = pv.nextDaySwitchRecommended || { totalCards: pv.items.length, totalMinutes: 0, requiredCount: 0, optionalCount: 0 };
       previewBox.innerHTML = `
         <div style="border:1px solid #CBD5E1;border-radius:14px;padding:12px;background:#F8FAFC;">
-          <div style="font-weight:900;font-size:0.94rem;margin-bottom:6px;">📋 대상: ${esc(pv.kidName)} · ${esc(pv.displayName)}</div>
+          <div id="s1-preset-preview-heading" tabindex="-1" style="font-weight:900;font-size:0.94rem;margin-bottom:6px;outline:none;">📋 미리보기 · 대상: ${esc(pv.kidName)} · ${esc(pv.displayName)}</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;padding:8px 10px;border-radius:10px;background:#EEF2FF;border:1px solid #C7D2FE;font-size:0.78rem;color:#1E3A8A;">
+            <span>적용 전 미리보기 (아직 저장되지 않음) · 기존 기록·코인 100% 보존 · 적용 시작일 <strong>${esc(pv.effectiveStartLabel || '')}</strong></span>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-s1-jump-apply" style="padding:4px 8px;font-size:0.74rem;white-space:nowrap;">⬇️ 아래 적용 버튼으로 이동</button>
+          </div>
+          <div data-preset-volume-compare="1" style="margin-bottom:10px;padding:9px 10px;border-radius:10px;background:#FFFFFF;border:1px solid #CBD5E1;font-size:0.79rem;line-height:1.5;color:#1E293B;">
+            <div style="font-weight:800;margin-bottom:4px;">📊 실제 카드 수 미리 비교 (오늘 vs 다음 예정일 ${esc(pv.effectiveStartLabel || '')})</div>
+            <div>• <strong>오늘 유지 카드:</strong> ${tk.cardCount}개${tk.cardCount > 0 ? ` (약 ${tk.totalMinutes}분 · 오늘 열린 카드는 그대로 유지)` : ' (오늘 열린 카드 없음)'}</div>
+            <div>• <strong>추가(기존 유지):</strong> 다음 예정일 총 <strong>${ndKeep.totalCards}개</strong> (필수 ${ndKeep.requiredCount} · 선택 ${ndKeep.optionalCount} · 약 ${ndKeep.totalMinutes}분)</div>
+            <div>• <strong>교체(추천 전환):</strong> 다음 예정일 총 <strong>${ndSwitch.totalCards}개</strong> (필수 ${ndSwitch.requiredCount} · 선택 ${ndSwitch.optionalCount} · 약 ${ndSwitch.totalMinutes}분 · 기존 미션만 비활성화)</div>
+          </div>
           <div style="font-size:0.8rem;color:#334155;line-height:1.5;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:#FFFFFF;border:1px solid #E2E8F0;">
             <div>🗓️ <strong>예정 요일:</strong> ${esc(pv.scheduledDayLabels || '')}</div>
             <div>🎯 <strong>인정 목표:</strong> ${esc(pv.missedDayPolicy || `주 ${pv.schedule.recognizedDaysGoal}일 인정`)}</div>
@@ -3883,6 +4356,20 @@
           </div>
         </div>
       `;
+      const pvHeading = document.getElementById('s1-preset-preview-heading');
+      if (pvHeading && typeof pvHeading.focus === 'function') {
+        try { pvHeading.focus({ preventScroll: false }); } catch (_) {}
+      }
+      const jumpApplyBtn = document.getElementById('btn-s1-jump-apply');
+      if (jumpApplyBtn) {
+        jumpApplyBtn.addEventListener('click', () => {
+          const applyBtnEl = document.getElementById('btn-s1-preset-apply');
+          if (applyBtnEl) {
+            try { applyBtnEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (_) {}
+            try { applyBtnEl.focus(); } catch (_) {}
+          }
+        });
+      }
       previewBox.querySelectorAll('input[name="s1-light-schedule"]').forEach((rad) => {
         rad.addEventListener('change', () => {
           renderPresetPreview(rawObj, sourcePath, previewReqGen, rad.value);
@@ -3904,9 +4391,13 @@
         if (res.ok) {
           activePreviewToken = null;
           showToast(`🎯 ${pv.kidName}에게 ${res.displayName} 적용 완료!`);
+          const startInfo = res.effectiveStartLabel ? ` · 실제 적용 시작일: ${res.effectiveStartLabel}` : '';
+          const volInfo = res.expectedNextDayVolume
+            ? ` · 다음 예정일 ${res.expectedNextDayVolume.totalCards}개(필수 ${res.expectedNextDayVolume.requiredCount}·선택 ${res.expectedNextDayVolume.optionalCount}, 약 ${res.expectedNextDayVolume.totalMinutes}분)`
+            : '';
           const detailMsg = res.applyMode === 'switch_recommended'
-            ? `프리셋 미션 ${res.appliedMissions}개 반영(재활성화 ${res.reactivatedCount || 0}건), 기존 미션 ${res.softDeactivatedCount}건 비활성화(과거 기록·코인 100% 보존)`
-            : `프리셋 미션 ${res.appliedMissions}개 반영(재활성화 ${res.reactivatedCount || 0}건), 기존 미션 ${res.preservedExistingCount}건 보존`;
+            ? `프리셋 미션 ${res.appliedMissions}개 반영(재활성화 ${res.reactivatedCount || 0}건), 기존 미션 ${res.softDeactivatedCount}건 비활성화(과거 기록·코인 100% 보존)${startInfo}${volInfo}`
+            : `프리셋 미션 ${res.appliedMissions}개 반영(재활성화 ${res.reactivatedCount || 0}건), 기존 미션 ${res.preservedExistingCount}건 보존${startInfo}${volInfo}`;
           previewBox.innerHTML = `<div class="s90-notice" style="background:#ECFDF5;border-color:#A7F3D0;color:#065F46;">✅ 적용 완료! (${esc(detailMsg)})</div>`;
         } else {
           showToast(res.error || '프리셋 적용 실패');
@@ -4055,19 +4546,27 @@
       const canShowUnlock = Boolean(isCorruptOrTxLocked && recInfo && recInfo.canRecoverVerifiedState && !recInfo.validJournalNeedsRetry && !recInfo.isChildOnlyDevice);
       const canShowExport = Boolean(!h.loadReadFailed && isCorruptOrTxLocked && recInfo && recInfo.ok && recInfo.identityValid && recInfo.prefValid && !recInfo.isChildOnlyDevice);
       let recSummary = '';
+      let recStateAttr = 'unknown';
       if (recInfo) {
+        const lockNote = recInfo.pinLockRemainingSec > 0 ? ` · 복구 PIN 잠금 중 (${recInfo.pinLockRemainingSec}초 남음)` : '';
         if (!recInfo.identityValid || !recInfo.prefValid) {
-          recSummary = ' (보호자·기기 신원 확인에 실패해 잠금 해제와 백업 내보내기가 차단되었어요 — 원본 데이터는 기기 로컬 저장소에 그대로 보존됩니다)';
+          recStateAttr = 'identity_corrupted';
+          recSummary = ' ([신원·설정 손상] 기기 신원·설정 데이터가 손상되어 보호자 확인을 할 수 없어 잠금 해제와 백업 내보내기가 차단되었어요 — 손상 데이터는 자동 초기화하지 않고 기기 로컬 저장소에 그대로 보존됩니다)';
         } else if (recInfo.validJournalNeedsRetry) {
+          recStateAttr = 'valid_journal_retry';
           recSummary = ' (정상 복구 저널이 남아 있어요 — [다시 읽기]로 안전하게 이어서 복구해 주세요)';
         } else if (recInfo.isChildOnlyDevice) {
-          recSummary = ' (자녀 기기에서는 잠금 해제와 백업 내보내기가 차단돼요 — 보호자 기기에서 복구해 주세요)';
+          recStateAttr = 'child_only_device';
+          recSummary = ' ([자녀 전용 기기] 신원 손상이 아니라 보호자 권한이 없는 자녀 전용 기기이므로 잠금 해제와 백업 내보내기가 차단돼요 — 보호자 기기에서 복구해 주세요)';
         } else if (recInfo.canRecoverVerifiedState) {
-          recSummary = ` (원본 상태·보호자 설정·원장 ${recInfo.summary.coinLedgerCount}건 정상 확인됨${recInfo.requiresGuardianPin ? ' · 보호자 PIN 확인 필요' : ''})`;
+          recStateAttr = 'recoverable_guardian';
+          recSummary = ` (원본 상태·보호자 설정·원장 ${recInfo.summary.coinLedgerCount}건 정상 확인됨${recInfo.requiresGuardianPin ? ' · 보호자 PIN 확인 필요' : ''}${lockNote})`;
         } else {
-          recSummary = ' (원본 상태 일부가 손상되어 자동 잠금 해제가 차단됨 — 보호자 인증 후 백업을 저장해 주세요)';
+          recStateAttr = 'state_corrupted_guardian';
+          recSummary = ` (원본 상태 일부가 손상되어 자동 잠금 해제가 차단됨 — 보호자 인증 후 백업을 저장해 주세요${lockNote})`;
         }
       }
+      bar.setAttribute('data-recovery-state', recStateAttr);
       bar.innerHTML = `
         <div style="font-weight:700;">⚠️ ${esc(h.lastError || '저장 오류가 발생했습니다. 변경 사항이 기기에 저장되지 않았을 수 있어요.')}${esc(recSummary)}</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -4141,28 +4640,44 @@
           if (info.requiresGuardianPin) {
             let modal = document.getElementById('tm-recovery-pin-modal');
             if (modal) modal.remove();
+            const initLockSec = Number(info.pinLockRemainingSec) || 0;
             modal = document.createElement('div');
             modal.id = 'tm-recovery-pin-modal';
-            modal.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,0.62);display:flex;align-items:center;justify-content:center;padding:16px;';
+            modal.setAttribute('role', 'dialog');
+            modal.setAttribute('aria-modal', 'true');
+            modal.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(15,23,42,0.62);display:flex;align-items:safe center;justify-content:center;padding:16px;overflow-y:auto;';
             modal.innerHTML = `
-              <div style="background:#fff;border-radius:16px;max-width:360px;width:100%;padding:20px;box-shadow:0 20px 40px rgba(0,0,0,0.25);color:#1E293B;">
+              <div style="background:#fff;border-radius:16px;max-width:360px;width:100%;padding:20px;box-shadow:0 20px 40px rgba(0,0,0,0.25);color:#1E293B;margin:auto;">
                 <div style="font-size:1.05rem;font-weight:800;margin-bottom:6px;">🔐 보호자 PIN 확인</div>
                 <div style="font-size:0.84rem;color:#475569;line-height:1.45;margin-bottom:12px;">
                   손상된 복구 저널만 정리하고 원본 상태(가정 ${info.summary.homes}개 · 자녀 ${info.summary.kids}명 · 원장 ${info.summary.coinLedgerCount}건)를 그대로 복구합니다.${info.backupExported ? '' : '<br><strong style="color:#B91C1C;">먼저 [1) 원본 백업 내보내기]를 권장해요.</strong>'}
                 </div>
-                <input id="tm-recovery-pin-input" type="password" inputmode="numeric" autocomplete="off" placeholder="보호자 PIN 입력" style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #CBD5E1;border-radius:10px;font-size:1rem;margin-bottom:8px;" />
-                <div id="tm-recovery-pin-err" style="font-size:0.8rem;color:#DC2626;min-height:18px;margin-bottom:10px;"></div>
+                <input id="tm-recovery-pin-input" type="password" inputmode="numeric" autocomplete="off" placeholder="보호자 PIN 입력" ${initLockSec > 0 ? 'disabled' : ''} style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #CBD5E1;border-radius:10px;font-size:1rem;margin-bottom:8px;" />
+                <div id="tm-recovery-pin-err" data-lock-remaining-sec="${initLockSec}" style="font-size:0.8rem;color:#DC2626;min-height:18px;margin-bottom:10px;">${initLockSec > 0 ? `보호자 PIN 시도 제한 중입니다 (${initLockSec}초 남음). 잠시 후 다시 시도해 주세요.` : ''}</div>
                 <div style="display:flex;gap:8px;justify-content:flex-end;">
                   <button type="button" class="btn btn-sm btn-outline" id="tm-recovery-pin-cancel">취소</button>
-                  <button type="button" class="btn btn-sm btn-primary" id="tm-recovery-pin-submit" style="background:#DC2626;border-color:#DC2626;">PIN 확인 후 복구</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="tm-recovery-pin-submit" ${initLockSec > 0 ? 'disabled' : ''} style="background:#DC2626;border-color:#DC2626;">PIN 확인 후 복구</button>
                 </div>
               </div>`;
             document.body.appendChild(modal);
             const inp = document.getElementById('tm-recovery-pin-input');
             const errEl = document.getElementById('tm-recovery-pin-err');
-            if (inp) inp.focus();
+            const submitBtn = document.getElementById('tm-recovery-pin-submit');
+            if (inp && !inp.disabled) inp.focus();
             document.getElementById('tm-recovery-pin-cancel').addEventListener('click', () => modal.remove());
-            document.getElementById('tm-recovery-pin-submit').addEventListener('click', () => {
+            submitBtn.addEventListener('click', () => {
+              const curInfo = S.inspectCorruptedRecovery ? S.inspectCorruptedRecovery() : null;
+              const curLockSec = curInfo ? (Number(curInfo.pinLockRemainingSec) || 0) : 0;
+              if (curLockSec > 0) {
+                if (errEl) {
+                  errEl.setAttribute('data-lock-remaining-sec', String(curLockSec));
+                  errEl.textContent = `보호자 PIN 시도 제한 중입니다 (${curLockSec}초 남음). 잠시 후 다시 시도해 주세요.`;
+                }
+                if (inp) inp.disabled = true;
+                submitBtn.disabled = true;
+                renderStorageHealthBanner();
+                return;
+              }
               const pinVal = inp ? inp.value.trim() : '';
               if (!pinVal) { if (errEl) errEl.textContent = '보호자 PIN을 입력해 주세요.'; return; }
               const ok = S.clearCorruptedLock({ pin: pinVal });
@@ -4172,7 +4687,19 @@
                 showToast(`보호자 설정과 원장(${info.summary.coinLedgerCount}건)을 보존한 채 안전하게 복구했어요!`);
                 render();
               } else {
-                if (errEl) errEl.textContent = '보호자 PIN이 일치하지 않거나 복구에 실패했어요.';
+                const afterInfo = S.inspectCorruptedRecovery ? S.inspectCorruptedRecovery() : null;
+                const afterLockSec = afterInfo ? (Number(afterInfo.pinLockRemainingSec) || 0) : 0;
+                if (afterLockSec > 0) {
+                  if (errEl) {
+                    errEl.setAttribute('data-lock-remaining-sec', String(afterLockSec));
+                    errEl.textContent = `보호자 PIN 시도 횟수 초과로 잠금 중입니다 (${afterLockSec}초 남음). 잠시 후 다시 시도해 주세요.`;
+                  }
+                  if (inp) inp.disabled = true;
+                  submitBtn.disabled = true;
+                  renderStorageHealthBanner();
+                } else if (errEl) {
+                  errEl.textContent = '보호자 PIN이 일치하지 않아요. 다시 확인해 입력해 주세요.';
+                }
               }
             });
             return;
@@ -4206,7 +4733,13 @@
     window.addEventListener('online', () => {
       const kid = activeKidId ? S.getKid(activeKidId) : null;
       const hid = (kid && kid.home_id) || activeParentHomeId || pref.lockedHomeId;
-      if (hid && S.canSync(hid)) S.sync(hid).then(() => renderTopbar()).catch(() => {});
+      if (currentRoute === 'k5') renderK5();
+      renderTopbar();
+      if (hid && S.canSync(hid)) S.sync(hid).then(() => { renderTopbar(); if (currentRoute === 'k5') renderK5(); }).catch(() => {});
+    });
+    window.addEventListener('offline', () => {
+      renderTopbar();
+      if (currentRoute === 'k5') renderK5();
     });
 
     const initKid = activeKidId ? S.getKid(activeKidId) : null;

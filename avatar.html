@@ -419,7 +419,7 @@
 
   <section class="panel">
     <nav class="tabs" role="tablist">
-      <button class="tab-btn active" data-tab="chars" type="button">✨ 캐릭터</button>
+      <div id="classicPreviewBar" style="display:none;width:100%;margin:0 0 6px;padding:8px 10px;border-radius:12px;background:rgba(30,41,59,0.92);border:1px solid rgba(129,140,248,0.65);color:#f8fafc;font-size:12px;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"></div><button class="tab-btn active" data-tab="chars" type="button">✨ 캐릭터</button>
       <button class="tab-btn" data-tab="style" type="button">👑 옷·장식</button>
       <button class="tab-btn" data-tab="rooms" type="button">🛋️ 비밀기지</button>
       <button class="tab-btn" data-tab="pets" type="button">🦊 펫·뽑기</button>
@@ -483,7 +483,7 @@
           <strong>🎁 미스터리 꾸미기 뽑기</strong>
           <p>미보유 모자·가구·오라·펫 중 1개 즉시 획득</p>
         </div>
-        <button class="gacha-btn" id="btnGacha" type="button">뽑기 · 10 <svg class="coin-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg></button>
+        <button class="gacha-btn" id="btnGacha" type="button">🛍️ 마켓에서 뽑기 · 10 <svg class="coin-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg></button>
       </div>
     </div>
   </section>
@@ -617,6 +617,57 @@
   let STORAGE_KEY = 'today_mission_avatar_studio_v32';
   const s90ImgCache = {};
   let s90PreviewEquip = null;
+  // v2.7.15 (Pillar A): Ephemeral preview state for unowned classic items — NEVER persisted to localStorage or parent
+  let classicPreview = null;
+  function getEffectiveHatId() { return (classicPreview && classicPreview.category === 'hats') ? classicPreview.id : state.hatId; }
+  function getEffectiveFilterId() { return (classicPreview && classicPreview.category === 'filters') ? classicPreview.id : state.filterId; }
+  function getEffectiveAuraId() { return (classicPreview && classicPreview.category === 'auras') ? classicPreview.id : state.auraId; }
+  function getEffectiveRoomId() { return (classicPreview && classicPreview.category === 'rooms') ? classicPreview.id : state.roomId; }
+  function getEffectivePetId() { return (classicPreview && classicPreview.category === 'pets') ? classicPreview.id : state.petId; }
+  function getEffectivePlacedProps() {
+    const base = Array.isArray(state.placedProps) ? state.placedProps : [];
+    if (classicPreview && classicPreview.category === 'props' && !base.includes(classicPreview.id)) {
+      return [...base, classicPreview.id];
+    }
+    return base;
+  }
+  function openMarketForClassicItem(category, itemId, isGacha) {
+    if (IS_EMBED && window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({
+          type: 'TM_OPEN_MARKET_ITEM',
+          section: 'classic',
+          category: String(category || 'hats'),
+          itemId: String(itemId || ''),
+          gacha: Boolean(isGacha)
+        }, PARENT_ORIGIN);
+      } catch (_) {}
+      showToast('🛍️ 마켓으로 이동해요!');
+    } else {
+      showToast('🛍️ 구매와 뽑기는 오늘의 미션 앱 마켓(#/k5)에서 진행할 수 있어요!');
+    }
+  }
+  function renderClassicPreviewBar() {
+    const bar = $('classicPreviewBar');
+    if (!bar) return;
+    if (!classicPreview) {
+      bar.style.display = 'none';
+      bar.innerHTML = '';
+      return;
+    }
+    bar.style.display = 'flex';
+    bar.innerHTML = `
+      <span>✨ <strong>${classicPreview.name}</strong> 미리보기 중 (${classicPreview.price}C · 저장 안 됨)</span>
+      <span style="display:inline-flex;gap:6px;">
+        <button type="button" id="btnPreviewGoMarket" style="padding:4px 9px;border-radius:8px;border:none;background:#6366f1;color:#fff;font-weight:700;cursor:pointer;font-size:11px;">🛍️ 마켓에서 보기</button>
+        <button type="button" id="btnPreviewClose" style="padding:4px 8px;border-radius:8px;border:1px solid #64748b;background:transparent;color:#e2e8f0;cursor:pointer;font-size:11px;">닫기</button>
+      </span>
+    `;
+    const goBtn = $('btnPreviewGoMarket');
+    if (goBtn) goBtn.onclick = () => openMarketForClassicItem(classicPreview.category, classicPreview.id, false);
+    const closeBtn = $('btnPreviewClose');
+    if (closeBtn) closeBtn.onclick = () => { classicPreview = null; renderUI(); };
+  }
   const S90_FULL_ROOM_COLLECTIONS = {
     season90_lt_explore: true,
     season90_lt_studio: true,
@@ -764,8 +815,8 @@
   // Helpers
   const $ = (id) => document.getElementById(id);
   const currentChar = () => CHARACTERS.find(c => c.id === state.charId) || CHARACTERS[0];
-  const currentRoom = () => ROOMS.find(r => r.id === state.roomId) || ROOMS[0];
-  const currentFilter = () => FILTERS.find(f => f.id === state.filterId) || FILTERS[0];
+  const currentRoom = () => ROOMS.find(r => r.id === getEffectiveRoomId()) || ROOMS[0];
+  const currentFilter = () => FILTERS.find(f => f.id === getEffectiveFilterId()) || FILTERS[0];
 
   let toastTimer = null;
   function showToast(msg) {
@@ -872,6 +923,7 @@
       </button>
     `).join('');
 
+    renderClassicPreviewBar();
     // Hats
     $('hatGrid').innerHTML = HATS.map(h => {
       const owned = state.ownedHats.includes(h.id);
@@ -880,7 +932,7 @@
           <div class="item-ico">${HEAD_THUMB_SVG[h.id] || h.ico}</div>
           <div class="item-txt">
             <strong>${h.name}</strong>
-            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.hatId === h.id ? '착용 중' : '보유') : `${h.price} 코인`}</span>
+            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.hatId === h.id ? '착용 중' : '보유') : `미리보기 · ${h.price}C`}</span>
           </div>
         </button>`;
     }).join('');
@@ -893,7 +945,7 @@
         <div class="item-ico">${f.ico}</div>
         <div class="item-txt">
           <strong>${f.name}</strong>
-          <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.filterId === f.id ? '적용 중' : '보유') : `${f.price} 코인`}</span>
+          <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.filterId === f.id ? '적용 중' : '보유') : `미리보기 · ${f.price}C`}</span>
         </div>
       </button>`;
     }).join('');
@@ -906,7 +958,7 @@
           <div class="item-ico">${AURA_THUMB_SVG[a.id] || a.ico}</div>
           <div class="item-txt">
             <strong>${a.name}</strong>
-            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.auraId === a.id ? '장착 중' : '보유') : `${a.price} 코인`}</span>
+            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.auraId === a.id ? '장착 중' : '보유') : `미리보기 · ${a.price}C`}</span>
           </div>
         </button>`;
     }).join('');
@@ -933,7 +985,7 @@
           <div class="item-ico">${PROP_THUMB_SVG[p.id] || p.ico}</div>
           <div class="item-txt">
             <strong>${p.name}</strong>
-            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (placed ? '배치 중 (터치해 빼기)' : '보유 (배치하기)') : `${p.price} 코인`}</span>
+            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (placed ? '배치 중 (터치해 빼기)' : '보유 (배치하기)') : `미리보기 · ${p.price}C`}</span>
           </div>
         </button>`;
     }).join('');
@@ -947,7 +999,7 @@
           <div class="item-ico">${thumb}</div>
           <div class="item-txt">
             <strong>${p.name}</strong>
-            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.petId === p.id ? '동행 중' : '보유') : `${p.price} 코인`}</span>
+            <span class="${owned ? 'owned-tag' : 'price-tag'}">${owned ? (state.petId === p.id ? '동행 중' : '보유') : `미리보기 · ${p.price}C`}</span>
           </div>
         </button>`;
     }).join('');
@@ -1082,7 +1134,7 @@
       pet.vy = -520;
       pet.spinVel = (Math.PI * 2) / 0.48;
       pet.sx.impulse(1.4); pet.sy.impulse(-1.2);
-      const pObj = PETS.find(p => p.id === state.petId) || PETS[0];
+      const pObj = PETS.find(p => p.id === effPetId) || PETS[0];
       spawnBurst(pet.x, pet.y - 35, 14, 'heart', [pObj.color, '#f9a8d4', '#ffffff']);
       playNotes(state.petId === 'cyber_cat' ? [659.25, 1046.5, 783.99] : [880, 1174.66, 1396.9], 0.1, 'sine', 0.1);
       showSpeech(pObj.line || '반짝반짝 기분 좋아!');
@@ -1190,7 +1242,7 @@
   }
 
   function drawRoomProps(c, w, h, t) {
-    const placed = Array.isArray(state.placedProps) ? state.placedProps : [];
+    const placed = getEffectivePlacedProps();
     if (!placed.length) return;
     const has = (id) => placed.includes(id);
     const s = Math.min(w / 680, h / 510);
@@ -1800,7 +1852,7 @@
     const rm = currentRoom();
     const ch = currentChar();
     const flt = currentFilter();
-    const bgIm = imgCache.bgs[state.roomId];
+    const bgIm = imgCache.bgs[getEffectiveRoomId()];
     const chIm = imgCache.chars[state.charId];
 
     if (!forExport) {
@@ -1972,13 +2024,13 @@
 
     const breath = forExport ? 0 : Math.sin(t * 2.4) * 0.013;
     const idleSway = forExport ? 0 : Math.sin(t * 1.45) * 0.014;
-    const hasPet = state.petId !== 'none';
+    const effPetId = getEffectivePetId(); const hasPet = effPetId !== 'none';
     const footY = h * 0.935;
     const charCenterX = w * (hasPet ? 0.44 : 0.50) + parX * 10;
     const charH = h * (ch.style === 'sd' ? 0.72 : 0.80);
 
     // Aura behind character
-    drawAura(c, charCenterX, footY - charH * 0.48 + (forExport ? 0 : rig.jumpY), t, state.auraId, getBondInfo().lv);
+    drawAura(c, charCenterX, footY - charH * 0.48 + (forExport ? 0 : rig.jumpY), t, getEffectiveAuraId(), getBondInfo().lv);
 
     // Contact shadow
     const shScale = Math.max(0.5, 1 + (forExport ? 0 : rig.jumpY) / 180);
@@ -2092,7 +2144,7 @@
 
       // Wearable Headwear (follows head rotation & bounce!)
       c.filter = 'none'; c.shadowBlur = 0;
-      drawHeadwear(c, state.hatId, ch.style, charW, charH, spec.head.py, t);
+      drawHeadwear(c, getEffectiveHatId(), ch.style, charW, charH, spec.head.py, t);
       // Season 90 Head / Face Wearables (v2.7.8: per-type anchors for hats vs headphones vs small pins)
       if (s90Eq.head) {
         const SMALL_HEAD_PINS = new Set([
@@ -2134,7 +2186,7 @@
 
     // 6. Animated Pet Companion
     if (hasPet) {
-      const pIm = imgCache.pets[state.petId];
+      const pIm = imgCache.pets[effPetId];
       const targetPX = w * 0.72 + Math.sin(t * 0.85) * 6 + parX * 12;
       const targetPY = footY - 4;
       if (!pet.init || forExport) { pet.x = targetPX; pet.y = targetPY; pet.init = true; }
@@ -2164,8 +2216,8 @@
       const psx = forExport ? 1 : pet.sx.step(dt);
       const psy = forExport ? 1 : pet.sy.step(dt);
       const pBreath = forExport ? 0 : Math.sin(t * 3.4) * 0.032;
-      const pIdleY = forExport ? 0 : (state.petId === 'cyber_cat' ? Math.sin(t * 2.5) * 8 - 10 : -Math.abs(Math.sin(t * 3.0)) * 7);
-      const pTilt = forExport ? 0 : Math.sin(t * (state.petId === 'cloud_pup' ? 7.5 : 4.2)) * 0.055;
+      const pIdleY = forExport ? 0 : (effPetId === 'cyber_cat' ? Math.sin(t * 2.5) * 8 - 10 : -Math.abs(Math.sin(t * 3.0)) * 7);
+      const pTilt = forExport ? 0 : Math.sin(t * (effPetId === 'cloud_pup' ? 7.5 : 4.2)) * 0.055;
       const pH = h * 0.29;
 
       // Pet ground shadow
@@ -2378,52 +2430,43 @@
     showSpeech(`${currentChar().name} 등장! 부위를 눌러봐!`);
   });
 
-  // Helper for shop unlock
-  function unlockOrEquip(list, ownedKey, id, onEquip) {
+  // v2.7.15 (Pillar A): Studio NEVER deducts coins or mutates ownership — owned items equip immediately; unowned items preview & link to Market
+  function selectOrPreview(category, list, ownedKey, id, onEquip) {
     const item = list.find(x => x.id === id);
     if (!item) return;
     if (!state[ownedKey].includes(id)) {
-      if (IS_EMBED && IS_SYNCED_HOME && item.price > 0) {
-        showToast('동기화 가정에서는 다기기 코인 충돌을 막기 위해 유료 구매가 보류돼요. 보유 아이템은 그대로 쓸 수 있어요!');
-        return;
-      }
-      if (state.coins < item.price) {
-        playNotes([220, 180], 0.13, 'sawtooth', 0.06);
-        showToast(`코인이 부족해요! (${item.price} 코인 필요 · 미션 성공이나 도감으로 모으세요)`);
-        return;
-      }
-      state.coins -= item.price;
-      notifyCoinDelta(-item.price, `아바타 꾸미기 구매: ${item.name}`);
-      state[ownedKey].push(id);
-      showToast(`✨ '${item.name}' 획득 완료!`);
-      playNotes([523.25, 659.25, 783.99, 1046.5], 0.14, 'triangle', 0.1);
-      spawnBurst(W * 0.5, H * 0.45, 22, 'star');
-    } else {
-      playNotes([587.33], 0.08, 'sine', 0.06);
+      classicPreview = { category, id: item.id, name: item.name, price: item.price };
+      playNotes([523.25, 659.25], 0.08, 'sine', 0.05);
+      showSpeech(`✨ '${item.name}' 미리보기! 마켓에서 살 수 있어`, 2400);
+      showToast(`✨ '${item.name}' 미리보기 중! 구매는 마켓(#/k5)에서 할 수 있어요.`);
+      renderUI();
+      return;
     }
+    if (classicPreview && classicPreview.category === category) classicPreview = null;
+    playNotes([587.33], 0.08, 'sine', 0.06);
     onEquip(item);
     saveState(); renderUI();
   }
 
   $('hatGrid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-hat]'); if (!b) return;
-    unlockOrEquip(HATS, 'ownedHats', b.dataset.hat, (it) => { state.hatId = it.id; rig.headY.impulse(80); });
+    selectOrPreview('hats', HATS, 'ownedHats', b.dataset.hat, (it) => { state.hatId = it.id; rig.headY.impulse(80); });
   });
   $('filterGrid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-filter]'); if (!b) return;
-    unlockOrEquip(FILTERS, 'ownedFilters', b.dataset.filter, (it) => { state.filterId = it.id; });
+    selectOrPreview('filters', FILTERS, 'ownedFilters', b.dataset.filter, (it) => { state.filterId = it.id; });
   });
   $('auraGrid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-aura]'); if (!b) return;
-    unlockOrEquip(AURAS, 'ownedAuras', b.dataset.aura, (it) => { state.auraId = it.id; });
+    selectOrPreview('auras', AURAS, 'ownedAuras', b.dataset.aura, (it) => { state.auraId = it.id; });
   });
   $('roomGrid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-room]'); if (!b) return;
-    unlockOrEquip(ROOMS, 'ownedRooms', b.dataset.room, (it) => { state.roomId = it.id; });
+    selectOrPreview('rooms', ROOMS, 'ownedRooms', b.dataset.room, (it) => { state.roomId = it.id; });
   });
   $('propGrid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-prop]'); if (!b) return;
-    unlockOrEquip(PROPS, 'ownedProps', b.dataset.prop, (it) => {
+    selectOrPreview('props', PROPS, 'ownedProps', b.dataset.prop, (it) => {
       if (state.placedProps.includes(it.id)) {
         state.placedProps = state.placedProps.filter(x => x !== it.id);
       } else {
@@ -2433,36 +2476,15 @@
   });
   $('petGrid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-pet]'); if (!b) return;
-    unlockOrEquip(PETS, 'ownedPets', b.dataset.pet, (it) => {
+    selectOrPreview('pets', PETS, 'ownedPets', b.dataset.pet, (it) => {
       state.petId = it.id;
       if (it.id !== 'none') { pet.vy = -420; showSpeech(it.line); }
     });
   });
 
-  // Gacha
+  // v2.7.15 (Pillar A): Gacha payment is unified in Market (#/k5) — studio button navigates directly to Market gacha
   $('btnGacha').addEventListener('click', () => {
-    const pool = [
-      ...HATS.filter(x => !state.ownedHats.includes(x.id)).map(item => ({ k: 'ownedHats', set: () => state.hatId = item.id, item })),
-      ...FILTERS.filter(x => !state.ownedFilters.includes(x.id)).map(item => ({ k: 'ownedFilters', set: () => state.filterId = item.id, item })),
-      ...PROPS.filter(x => !state.ownedProps.includes(x.id)).map(item => ({ k: 'ownedProps', set: () => { if (!state.placedProps.includes(item.id)) state.placedProps.push(item.id); }, item })),
-      ...AURAS.filter(x => !state.ownedAuras.includes(x.id)).map(item => ({ k: 'ownedAuras', set: () => state.auraId = item.id, item })),
-      ...PETS.filter(x => !state.ownedPets.includes(x.id)).map(item => ({ k: 'ownedPets', set: () => state.petId = item.id, item }))
-    ];
-    if (!pool.length) { showToast('🏆 모든 꾸미기 아이템과 펫을 이미 다 모았어요!'); return; }
-    if (IS_EMBED && IS_SYNCED_HOME) {
-      showToast('동기화 가정에서는 다기기 코인 충돌을 막기 위해 뽑기 결제가 보류돼요. 보유 아이템은 그대로 쓸 수 있어요!');
-      return;
-    }
-    if (state.coins < 10) { showToast('뽑기에는 10 코인이 필요해요! 미션 성공 버튼을 눌러보세요'); return; }
-    state.coins -= 10;
-    notifyCoinDelta(-10, '아바타 미스터리 뽑기');
-    const pick = pool[Math.floor(Math.random() * pool.length)];
-    state[pick.k].push(pick.item.id);
-    pick.set();
-    saveState(); renderUI();
-    spawnBurst(W * 0.5, H * 0.45, 30, 'star');
-    playNotes([523.25, 659.25, 783.99, 1046.5], 0.16, 'triangle', 0.11);
-    showToast(`🎁 대박! '${pick.item.name}' 획득 & 바로 적용!`);
+    openMarketForClassicItem('gacha', '', true);
   });
 
   $('btnSound').addEventListener('click', () => {
@@ -2514,6 +2536,7 @@
           ACTIVE_KID_ID = d.kidId;
           state = loadStateForKey(STORAGE_KEY);
           s90PreviewEquip = null;
+          classicPreview = null;
         } else {
           ACTIVE_KID_ID = d.kidId;
         }

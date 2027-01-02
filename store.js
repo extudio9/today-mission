@@ -1056,11 +1056,25 @@
   }
 
   const BACKUP_REDACT_MAX_DEPTH = 12;
+  function _normalizeBackupSecretKey(k) {
+    return String(k || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  }
   const BACKUP_SECRET_KEYS = new Set([
-    'parentpinhash', 'parentpin', 'recoverycodehash', 'recoverycode',
-    'pinhash', 'pin_hash', 'recovery_code', 'recovery_hash', 'parent_pin_hash', 'parent_pin'
+    'parentpinhash', 'parentpin', 'parentpinsalt',
+    'recoverycodehash', 'recoverycode', 'recoverycodesalt', 'recoveryhash',
+    'pinhash', 'pinsalt',
+    'synctoken', 'authtoken', 'accesstoken', 'refreshtoken',
+    'idtoken', 'sessiontoken', 'bearertoken',
+    'apikey', 'secretkey', 'privatekey', 'clientsecret',
+    'password', 'passcode', 'authorization'
   ]);
-  const BACKUP_SECRET_TEXT_RE = /(parentPinHash|parentPin|recoveryCodeHash|recoveryCode|pinHash|pin_hash|recovery_code|recovery_hash|parent_pin_hash|parent_pin)/i;
+  const BACKUP_SECRET_KEY_TOKEN_PATTERN =
+    '(?:parent[\\s_-]*pin(?:[\\s_-]*(?:hash|salt))?|recovery[\\s_-]*(?:code(?:[\\s_-]*(?:hash|salt))?|hash)|pin[\\s_-]*(?:hash|salt)|(?:sync|auth|access|refresh|id|session|bearer)[\\s_-]*token|api[\\s_-]*key|secret[\\s_-]*key|private[\\s_-]*key|client[\\s_-]*secret|password|passcode|authorization)';
+  const BACKUP_SECRET_KV_RE = new RegExp(
+    '((?:["\']?\\b' + BACKUP_SECRET_KEY_TOKEN_PATTERN + '\\b["\']?)\\s*[:=]\\s*)(?:(Bearer\\s+)([^\\s,;\\]\\}"\'&]+)|(["\'])([^"\']*)\\4|([^\\s,;\\]\\}"\'&]+))',
+    'gi'
+  );
+  const BACKUP_SECRET_TEXT_RE = new RegExp('\\b' + BACKUP_SECRET_KEY_TOKEN_PATTERN + '\\b', 'i');
 
   function _recordBackupExclusion(stats, reason) {
     if (!stats) return;
@@ -1069,6 +1083,34 @@
     if (reason && stats.excludedReasons.indexOf(reason) === -1) {
       stats.excludedReasons.push(reason);
     }
+  }
+
+  function _redactPlaintextSecretsForBackup(str, stats) {
+    let matchedKv = false;
+    const redacted = String(str).replace(BACKUP_SECRET_KV_RE, (full, prefix, bearerPrefix, bearerVal, quote, quotedVal, bareVal) => {
+      matchedKv = true;
+      if (stats) stats.redactedCount = (stats.redactedCount || 0) + 1;
+      if (bearerPrefix) return prefix + bearerPrefix + '[REDACTED]';
+      if (quote) return prefix + quote + '[REDACTED]' + quote;
+      return prefix + '[REDACTED]';
+    });
+    if (matchedKv) {
+      // Verify no unredacted secret-like token remains outside already-redacted KV spans
+      const remainder = redacted.replace(
+        new RegExp('(?:["\']?\\b' + BACKUP_SECRET_KEY_TOKEN_PATTERN + '\\b["\']?)\\s*[:=]\\s*(?:Bearer\\s+)?["\']?\\[REDACTED\\]["\']?', 'gi'),
+        ''
+      );
+      if (BACKUP_SECRET_TEXT_RE.test(remainder)) {
+        _recordBackupExclusion(stats, 'unverified_secret_like_string');
+        return '[EXCLUDED_UNVERIFIED_STRING]';
+      }
+      return redacted;
+    }
+    if (BACKUP_SECRET_TEXT_RE.test(redacted)) {
+      _recordBackupExclusion(stats, 'unverified_secret_like_string');
+      return '[EXCLUDED_UNVERIFIED_STRING]';
+    }
+    return redacted;
   }
 
   function _deepRedactSecretsForBackup(value, depth, stats, keyHint) {
@@ -1082,7 +1124,7 @@
       return '[EXCLUDED_MAX_DEPTH]';
     }
 
-    // Uniform string handling for root, object property values, AND array elements (including nested JSON strings).
+    // Uniform string handling for root, object property values, AND array elements (including nested & multi-encoded JSON strings).
     if (typeof value === 'string') {
       const trimmed = value.trim();
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -1094,15 +1136,22 @@
           return isPrefKey ? '[EXCLUDED_UNPARSEABLE_PREF]' : '[EXCLUDED_UNPARSEABLE_JSON]';
         }
       }
+      // Handle double/triple JSON-stringified strings (e.g. ""{\"parent-pin\":\"...\"}"")
+      if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+        try {
+          const parsedStr = JSON.parse(value);
+          if (typeof parsedStr === 'string') {
+            return JSON.stringify(_deepRedactSecretsForBackup(parsedStr, d + 1, stats, keyHint));
+          }
+        } catch (_) {
+          // Fall through to plaintext handling
+        }
+      }
       if (isPrefKey && trimmed.length > 0) {
         _recordBackupExclusion(stats, 'unparseable_pref');
         return '[EXCLUDED_UNPARSEABLE_PREF]';
       }
-      if (BACKUP_SECRET_TEXT_RE.test(value)) {
-        _recordBackupExclusion(stats, 'unverified_secret_like_string');
-        return '[EXCLUDED_UNVERIFIED_STRING]';
-      }
-      return value;
+      return _redactPlaintextSecretsForBackup(value, stats);
     }
 
     if (Array.isArray(value)) {
@@ -1112,7 +1161,7 @@
     if (typeof value === 'object') {
       const out = {};
       Object.keys(value).forEach((k) => {
-        if (BACKUP_SECRET_KEYS.has(String(k).trim().toLowerCase())) {
+        if (BACKUP_SECRET_KEYS.has(_normalizeBackupSecretKey(k))) {
           if (stats) stats.redactedCount = (stats.redactedCount || 0) + 1;
           out[k] = value[k] ? '[REDACTED]' : value[k];
           return;
@@ -1216,8 +1265,18 @@
       txJournalExcluded,
       txJournalNotice,
       raw: {
-        state: rawState || storageHealth.rawBackups.state || '',
-        queue: rawQueue || storageHealth.rawBackups.queue || '',
+        state: (() => {
+          const sSrc = rawState || storageHealth.rawBackups.state || '';
+          if (!sSrc) return '';
+          try { return JSON.stringify(_deepRedactSecretsForBackup(JSON.parse(sSrc), 0, redactStats, '')); }
+          catch (_) { return _redactPlaintextSecretsForBackup(sSrc, redactStats); }
+        })(),
+        queue: (() => {
+          const qSrc = rawQueue || storageHealth.rawBackups.queue || '';
+          if (!qSrc) return '';
+          try { return JSON.stringify(_deepRedactSecretsForBackup(JSON.parse(qSrc), 0, redactStats, '')); }
+          catch (_) { return _redactPlaintextSecretsForBackup(qSrc, redactStats); }
+        })(),
         pref: redactedPref,
         txJournal: redactedTx
       }
@@ -1592,14 +1651,24 @@
         const hasS90Tracking = Boolean(
           s90 && (s90.optedIn || s90.activePreset || (s90.weeklyAdjEffects && Object.keys(s90.weeklyAdjEffects).length > 0))
         );
-        if (!hasS90Tracking) return;
-        if (!s90.manualMissionEdits || typeof s90.manualMissionEdits !== 'object') s90.manualMissionEdits = {};
+        const hasBoolRequired = typeof mRow.required === 'boolean';
+        if (!hasS90Tracking && !hasBoolRequired) return;
         const editIso = String(mRow.updated_at || new Date().toISOString());
-        s90.manualMissionEdits[mRow.id] = {
-          active: Boolean(mRow.active),
-          deleted: Boolean(mRow.deleted),
-          updatedAt: editIso
-        };
+        if (hasS90Tracking) {
+          if (!s90.manualMissionEdits || typeof s90.manualMissionEdits !== 'object') s90.manualMissionEdits = {};
+          s90.manualMissionEdits[mRow.id] = {
+            active: Boolean(mRow.active),
+            deleted: Boolean(mRow.deleted),
+            updatedAt: editIso
+          };
+        }
+        if (hasBoolRequired) {
+          if (!s90.missionRequiredMap || typeof s90.missionRequiredMap !== 'object') s90.missionRequiredMap = {};
+          s90.missionRequiredMap[mRow.id] = {
+            required: mRow.required,
+            updatedAt: editIso
+          };
+        }
         writeKidSeason90StateInMemory(kidId, s90);
         if (!queuedKidIds.has(kidId)) {
           queuedKidIds.add(kidId);
@@ -1809,17 +1878,28 @@
 
   function applyPairCode(codeText) {
     const clean = String(codeText || '').trim();
-    if (!clean.startsWith('TM2-')) throw new Error('올바른 기기 연결 코드가 아닙니다.');
-    const bin = atob(clean.slice(4));
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const payload = JSON.parse(new TextDecoder().decode(bytes));
-    if (!payload || !payload.home || typeof payload.home.id !== 'string' || !payload.home.id.trim()) throw new Error('연결 코드 데이터가 손상되었습니다.');
-    if (payload.v !== 2 && payload.v !== 3) throw new Error('지원하지 않는 연결 코드 버전입니다.');
+    if (!clean.startsWith('TM2-')) {
+      throw new Error('올바른 기기 연결 코드(TM2-...) 형식이 아니에요. 부모 기기에서 연결 코드를 다시 복사해 입력해 주세요.');
+    }
+    let payload = null;
+    try {
+      const bin = atob(clean.slice(4));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      payload = JSON.parse(new TextDecoder().decode(bytes));
+    } catch (_) {
+      throw new Error('연결 코드가 손상되었거나 일부가 빠졌어요. 부모 기기에서 연결 코드를 다시 복사해 정확히 붙여넣어 주세요.');
+    }
+    if (!payload || !payload.home || typeof payload.home.id !== 'string' || !payload.home.id.trim()) {
+      throw new Error('연결 코드 데이터가 손상되었어요. 부모 기기에서 새 연결 코드를 다시 복사해 입력해 주세요.');
+    }
+    if (payload.v !== 2 && payload.v !== 3) {
+      throw new Error('지원하지 않는 연결 코드 버전이에요. 부모 기기에서 최신 연결 코드를 다시 복사해 입력해 주세요.');
+    }
     const pairPref = payload.pref;
     if (!pairPref || typeof pairPref !== 'object' || Array.isArray(pairPref) ||
         typeof pairPref.familyCode !== 'string' || typeof pairPref.scriptUrl !== 'string') {
-      throw new Error('연결 코드의 설정 데이터가 손상되었습니다.');
+      throw new Error('연결 코드의 설정 데이터가 손상되었어요. 부모 기기에서 연결 코드를 다시 복사해 입력해 주세요.');
     }
     if ((payload.v === 3 && (payload.role !== 'child' || pairPref.deviceRole !== 'child')) ||
         (payload.v === 2 && ((payload.role !== undefined && payload.role !== 'child') ||
@@ -1891,6 +1971,11 @@
     };
   }
 
+  function getQueueCount(homeId) {
+    if (!Array.isArray(queue)) return 0;
+    return homeId ? queue.filter((q) => q && q.home_id === homeId).length : queue.length;
+  }
+
   const CARD_STATUS_RANK = { planned: 0, running: 1, skipped: 2, pending_review: 2.5, done: 3 };
 
   function mergeRecords(table, incomingRows, homeId) {
@@ -1913,12 +1998,21 @@
       if (table === 'day_card') {
         const inTs = row.updated_at ? Date.parse(row.updated_at) || 0 : 0;
         const exTs = existing.updated_at ? Date.parse(existing.updated_at) || 0 : 0;
+        const rankIn = CARD_STATUS_RANK[row.status] ?? 0;
+        const rankEx = CARD_STATUS_RANK[existing.status] ?? 0;
+        // P1 (v2.7.17): Never allow stale planned/running/skipped to revert done/pending_review;
+        // always accept incoming done/pending_review over lower rank even under minor clock skew.
+        if (rankEx >= 2.5 && rankIn < rankEx) {
+          return;
+        }
+        if (rankIn >= 2.5 && rankIn > rankEx) {
+          list[idx] = Object.assign({}, existing, row); merged++;
+          return;
+        }
         if (inTs > exTs) {
           list[idx] = Object.assign({}, existing, row); merged++;
-        } else if (inTs === exTs) {
-          const rankIn = CARD_STATUS_RANK[row.status] ?? 0;
-          const rankEx = CARD_STATUS_RANK[existing.status] ?? 0;
-          if (rankIn > rankEx) { list[idx] = Object.assign({}, existing, row); merged++; }
+        } else if (inTs === exTs && rankIn > rankEx) {
+          list[idx] = Object.assign({}, existing, row); merged++;
         }
         return;
       }
@@ -1964,6 +2058,9 @@
     });
     if (table === 'kid' || table === 'mission') {
       reconcileWeeklyAdjustmentMissions(homeId);
+    }
+    if (table === 'kid' || table === 'mission' || table === 'day_card') {
+      reconcileSyncedMetadata(homeId);
     }
     return merged;
   }
@@ -2131,6 +2228,67 @@
     return baseMs > 0 ? new Date(baseMs + 1).toISOString() : new Date().toISOString();
   }
 
+  // P1 (v2.7.17): Hydrate mission.required / day_card.required and explicit reopenSkippedCard transitions
+  // from kid.avatar_state.season90 so Code.gs (8fa18cf) sync converges identically across devices A/B/C
+  // without altering deployed Code.gs headers or CARD_RANK, and without ever reverting done/pending_review.
+  function reconcileSyncedMetadata(homeId) {
+    const kids = (Array.isArray(state.kid) ? state.kid : []).filter((k) => k && k.id && (!homeId || k.home_id === homeId));
+    if (!kids.length) return 0;
+    let touched = 0;
+    kids.forEach((kid) => {
+      const s90 = getKidSeason90State(kid.id);
+      const reqMap = (s90 && s90.missionRequiredMap && typeof s90.missionRequiredMap === 'object') ? s90.missionRequiredMap : {};
+      const reopenMap = (s90 && s90.reopenedCards && typeof s90.reopenedCards === 'object') ? s90.reopenedCards : {};
+
+      const missionById = new Map();
+      (Array.isArray(state.mission) ? state.mission : []).forEach((m) => {
+        if (!m || !m.id || m.kid_id !== kid.id) return;
+        missionById.set(m.id, m);
+        const rec = reqMap[m.id];
+        if (rec && typeof rec.required === 'boolean') {
+          const recTs = Date.parse(rec.updatedAt || '') || 0;
+          const mTs = Date.parse(m.updated_at || '') || 0;
+          if (typeof m.required !== 'boolean' || (recTs > mTs && m.required !== rec.required)) {
+            m.required = rec.required;
+            touched++;
+          }
+        }
+      });
+
+      (Array.isArray(state.day_card) ? state.day_card : []).forEach((c) => {
+        if (!c || !c.id || c.kid_id !== kid.id || c.deleted) return;
+        if (typeof c.required !== 'boolean') {
+          const linkedM = missionById.get(c.mission_id);
+          const rec = reqMap[c.mission_id];
+          if (linkedM && typeof linkedM.required === 'boolean') {
+            c.required = linkedM.required;
+            touched++;
+          } else if (rec && typeof rec.required === 'boolean') {
+            c.required = rec.required;
+            touched++;
+          }
+        }
+        // Only apply explicit reopen to cards currently 'skipped' (NEVER revert done/pending_review/running)
+        if (c.status === 'skipped') {
+          const rInfo = reopenMap[c.id];
+          if (rInfo && rInfo.date === c.date && rInfo.reopenedAt) {
+            const reopenTs = Date.parse(rInfo.reopenedAt) || 0;
+            const cardTs = Date.parse(c.updated_at || '') || 0;
+            if ((reopenTs > cardTs) || (reopenTs === cardTs && String(rInfo.reopenedAt) > String(c.updated_at || ''))) {
+              c.status = 'planned';
+              c.flipped = true;
+              c.ended_at = '';
+              c.paused_at = '';
+              c.updated_at = rInfo.reopenedAt;
+              touched++;
+            }
+          }
+        }
+      });
+    });
+    return touched;
+  }
+
   async function sync(homeId) {
     if (isStorageWriteLocked()) return { ok: false, skipped: true, locked: true, status: getSyncStatus(homeId) };
     if (!homeId || !canSync(homeId) || syncingMap[homeId]) return { ok: false, skipped: true, status: getSyncStatus(homeId) };
@@ -2167,6 +2325,7 @@
           if (rows.length) mergeRecords(t, rows, homeId);
         });
         reconcileWeeklyAdjustmentMissions(homeId);
+        reconcileSyncedMetadata(homeId);
       }
 
       const homeQueue = queue.filter((q) => q.home_id === homeId);
@@ -2306,6 +2465,7 @@
     const nowIso = new Date().toISOString();
     // Apply any scheduled next-week adjustment when effectiveWeekStart has arrived
     applyPendingWeeklyAdjustmentsIfDue(kidId, today);
+    reconcileSyncedMetadata(kid.home_id);
 
     // P1 (v2.7.5): Mid-day preset switch freezes today's existing day_card set until scheduleEffectiveDate
     const s90Freeze = getKidSeason90State(kidId);
@@ -2351,20 +2511,23 @@
       const nextMin = Number(m.minutes) || 15;
       const nextCoin = Number(m.coin != null ? m.coin : m.coin_value) || 1;
       const nextDetail = m.detail || '';
+      const nextRequired = m.required !== false;
       if (c.status === 'planned') {
-        if (c.title !== m.title || c.detail !== nextDetail || Number(c.minutes) !== nextMin || Number(c.coin_value) !== nextCoin || Number(c.slot) !== slot) {
+        if (c.title !== m.title || c.detail !== nextDetail || Number(c.minutes) !== nextMin || Number(c.coin_value) !== nextCoin || Number(c.slot) !== slot || (c.required !== false) !== nextRequired) {
           c.title = m.title;
           c.detail = nextDetail;
           c.minutes = nextMin;
           c.coin_value = nextCoin;
           c.slot = slot;
+          c.required = nextRequired;
           c.updated_at = nowIso;
           changed.push({ table: 'day_card', row: c });
         }
-      } else if (c.title !== m.title || c.detail !== nextDetail || Number(c.slot) !== slot) {
+      } else if (c.title !== m.title || c.detail !== nextDetail || Number(c.slot) !== slot || (c.required !== false) !== nextRequired) {
         c.title = m.title;
         c.detail = nextDetail;
         c.slot = slot;
+        c.required = nextRequired;
         c.updated_at = nowIso;
         changed.push({ table: 'day_card', row: c });
       }
@@ -2377,6 +2540,7 @@
         id: `dc_${today}_${kidId}_${m.id}`, home_id: kid.home_id, kid_id: kidId,
         date: today, slot: idx + 1, mission_id: m.id,
         title: m.title, detail: m.detail || '', minutes: Number(m.minutes) || 15, coin_value: Number(m.coin != null ? m.coin : m.coin_value) || 1,
+        required: m.required !== false,
         status: 'planned', started_at: '', paused_ms: 0, paused_at: '', ended_at: '',
         flipped: false, updated_at: nowIso
       };
@@ -2592,6 +2756,50 @@
     Object.assign(card, patch, { updated_at: new Date().toISOString() });
     save([{ table: 'day_card', row: card }], card.home_id);
     return card;
+  }
+
+  // v2.7.15 (Pillar B2): Re-challenge ONLY today's skipped card in-place (zero duplicate cards/logs/coins)
+  function reopenSkippedCard(cardId) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const card = state.day_card.find((c) => c.id === cardId && !c.deleted);
+    if (!card) return { ok: false, reason: 'card_not_found' };
+    const today = formatDateLocal(new Date());
+    if (card.date !== today) return { ok: false, reason: 'not_today_card' };
+    if (card.status !== 'skipped') return { ok: false, reason: 'not_skipped_card', status: card.status };
+    const kid = getKid(card.kid_id);
+    const snap = Object.assign({}, card);
+    const snapKidAv = kid ? kid.avatar_state : null;
+    const snapKidUp = kid ? kid.updated_at : null;
+    const snapQueueLen = queue.length;
+    const reopenIso = bumpIsoAfter(new Date().toISOString(), snap.updated_at || '');
+    card.status = 'planned';
+    card.flipped = true;
+    card.ended_at = '';
+    card.paused_at = '';
+    card.updated_at = reopenIso;
+    const changedRows = [{ table: 'day_card', row: card }];
+    if (kid) {
+      const s90 = getKidSeason90State(kid.id);
+      if (!s90.reopenedCards || typeof s90.reopenedCards !== 'object') s90.reopenedCards = {};
+      s90.reopenedCards[card.id] = {
+        date: card.date,
+        reopenedAt: reopenIso,
+        skippedAt: String(snap.updated_at || '')
+      };
+      writeKidSeason90StateInMemory(kid.id, s90);
+      changedRows.push({ table: 'kid', row: kid });
+    }
+    const saved = save(changedRows, card.home_id);
+    if (!saved) {
+      Object.assign(card, snap);
+      if (kid) {
+        kid.avatar_state = snapKidAv;
+        kid.updated_at = snapKidUp;
+      }
+      queue.length = snapQueueLen;
+      return { ok: false, reason: 'save_failed', rolledBack: true };
+    }
+    return { ok: true, card };
   }
 
   function getNetCoinsForRef(kidId, refId) {
@@ -2872,42 +3080,357 @@
     return { already: false, coin: row, granted, requested: 1, cappedByLimit: allowed === 0, stampDate: targetDate, stampRecorded: s90Changed };
   }
 
-  // K6 parent-receive boundary: independently block synced-home negative spend & negative balance
-  function spendLegacyAvatarCoin(kidId, amount, note) {
+  // v2.7.15 (Pillar A): All paid studio purchases & gacha are unified in Market (#/k5) only
+  const CLASSIC_STUDIO_CATALOG = {
+    hats: [
+      { id: 'none', name: '장식 없음', ico: '➖', price: 0 },
+      { id: 'crown', name: '미니 로열 티아라', ico: '👑', price: 0 },
+      { id: 'halo', name: '별빛 홀로 헤일로', ico: '😇', price: 10 },
+      { id: 'catears', name: '네온 홀로 캣이어', ico: '🐱', price: 12 },
+      { id: 'ribbon', name: '스타라이트 헤어핀', ico: '🎀', price: 10 },
+      { id: 'wings_hair', name: '엔젤 미니 날개핀', ico: '🕊️', price: 12 },
+      { id: 'devil_horns', name: '네온 데빌 혼', ico: '😈', price: 14 },
+      { id: 'star_orbit', name: '코스믹 별자리 링', ico: '🌟', price: 16 },
+      { id: 'cyber_visor', name: '홀로 사이버 고글', ico: '🥽', price: 14 }
+    ],
+    filters: [
+      { id: 'original', name: '오리지널', ico: '🎨', price: 0 },
+      { id: 'neon_cyber', name: '네온 사이버', ico: '💠', price: 0 },
+      { id: 'pastel_dream', name: '파스텔 드림', ico: '🌸', price: 0 },
+      { id: 'golden_hero', name: '골든 히어로', ico: '🌟', price: 0 },
+      { id: 'midnight_violet', name: '미드나잇 퍼플', ico: '🔮', price: 8 },
+      { id: 'sunset_warm', name: '노을 감성 필름', ico: '🌇', price: 8 },
+      { id: 'emerald_aura', name: '에메랄드 민트', ico: '🍃', price: 8 },
+      { id: 'crimson_blaze', name: '크림슨 블레이즈', ico: '🔥', price: 10 }
+    ],
+    auras: [
+      { id: 'none', name: '오라 없음', ico: '⭕', price: 0 },
+      { id: 'cyber_ring', name: '홀로그램 링', ico: '💠', price: 0 },
+      { id: 'gold_burst', name: '골드 스타버스트', ico: '✨', price: 14 },
+      { id: 'neon_wings', name: '네온 에너지 윙', ico: '⚡', price: 18 },
+      { id: 'sakura_swirl', name: '벚꽃 소용돌이', ico: '🌸', price: 16 },
+      { id: 'lightning_field', name: '번개 스파크 필드', ico: '🌩️', price: 18 },
+      { id: 'galaxy_orbit', name: '은하수 행성 궤도', ico: '🪐', price: 20 },
+      { id: 'heart_aura', name: '하트 버블 오라', ico: '💖', price: 14 },
+      { id: 'frost_crystal', name: '아이스 크리스탈', ico: '❄️', price: 16 }
+    ],
+    rooms: [
+      { id: 'loft', name: '노을 다락방', sub: '감성 로파이 스튜디오', ico: '🏠', price: 0, asset: 'assets/avatar/img_08.webp' },
+      { id: 'cyber', name: '네온 사이버 아지트', sub: '하이테크 게이밍 베이스', ico: '🌆', price: 15, asset: 'assets/avatar/img_09.webp' },
+      { id: 'star', name: '별빛 옥상 천문대', sub: '은하수 & 망원경 루프탑', ico: '🔭', price: 20, asset: 'assets/avatar/img_10.webp' },
+      { id: 'blossom', name: '벚꽃 하늘 테라스', sub: '오션뷰 벚꽃 루프탑', ico: '🌸', price: 25, asset: 'assets/avatar/img_11.webp' }
+    ],
+    props: [
+      { id: 'shelf', name: '네온 트로피 선반', desc: '왼쪽 벽 · LED 장식장', ico: '🏆', price: 0 },
+      { id: 'frame', name: '별빛 감성 액자', desc: '오른쪽 벽 · 달빛 프레임', ico: '🖼️', price: 10 },
+      { id: 'beanbag', name: '포근한 빈백 소파', desc: '왼쪽 바닥 · 별 쿠션', ico: '🛋️', price: 14 },
+      { id: 'globe', name: '홀로그램 지구본', desc: '오른쪽 바닥 · 행성 스탠드', ico: '🌍', price: 12 },
+      { id: 'garland', name: '별빛 페어리 전구', desc: '천장 상단 · 감성 조명', ico: '💡', price: 10 },
+      { id: 'neon_sign', name: 'LEVEL UP 네온사인', desc: '왼쪽 상단 · 네온 간판', ico: '⚡', price: 15 },
+      { id: 'speaker', name: '네온 비트 스피커', desc: '왼쪽 바닥 · 펄스 우퍼', ico: '🔊', price: 12 },
+      { id: 'crystal_lamp', name: '달빛 크리스탈 램프', desc: '오른쪽 바닥 · 보름달 무드등', ico: '🌕', price: 14 }
+    ],
+    pets: [
+      { id: 'star_fox', name: '별빛 아기 여우', desc: '콩콩 뛰는 별빛 파트너', ico: '🦊', price: 0, asset: 'assets/avatar/img_12.webp' },
+      { id: 'cyber_cat', name: '사이버 네온 고양이', desc: '둥둥 떠다니는 냥이', ico: '🐱', price: 14, asset: 'assets/avatar/img_13.webp' },
+      { id: 'cloud_pup', name: '구름 골든 강아지', desc: '꼬리 흔드는 활발 댕댕이', ico: '🐶', price: 14, asset: 'assets/avatar/img_14.webp' },
+      { id: 'none', name: '펫 휴식 중', desc: '캐릭터만 단독 표시', ico: '💤', price: 0 }
+    ]
+  };
+  const CLASSIC_CATEGORY_META = {
+    hats: { label: '옷·장식', ownedKey: 'ownedHats', equipKey: 'hatId', defaults: ['none', 'crown', 'halo'] },
+    filters: { label: '필터', ownedKey: 'ownedFilters', equipKey: 'filterId', defaults: ['original', 'neon_cyber', 'pastel_dream', 'golden_hero'] },
+    auras: { label: '오라', ownedKey: 'ownedAuras', equipKey: 'auraId', defaults: ['none', 'cyber_ring'] },
+    rooms: { label: '비밀기지 배경', ownedKey: 'ownedRooms', equipKey: 'roomId', defaults: ['loft'] },
+    props: { label: '비밀기지 소품', ownedKey: 'ownedProps', equipKey: 'placedProps', defaults: ['shelf'], isMulti: true },
+    pets: { label: '펫', ownedKey: 'ownedPets', equipKey: 'petId', defaults: ['star_fox', 'none'] }
+  };
+  const CLASSIC_GACHA_PRICE = 10;
+  const _classicTxInFlight = new Set();
+
+  function getClassicStudioCatalog() {
+    return CLASSIC_STUDIO_CATALOG;
+  }
+
+  function _normalizeClassicAvatarState(rawAv) {
+    const base = (rawAv && typeof rawAv === 'object' && !Array.isArray(rawAv)) ? Object.assign({}, rawAv) : {};
+    Object.keys(CLASSIC_CATEGORY_META).forEach((cat) => {
+      const m = CLASSIC_CATEGORY_META[cat];
+      const arr = Array.isArray(base[m.ownedKey]) ? base[m.ownedKey].slice() : m.defaults.slice();
+      m.defaults.forEach((dId) => { if (!arr.includes(dId)) arr.push(dId); });
+      base[m.ownedKey] = Array.from(new Set(arr));
+    });
+    if (!Array.isArray(base.placedProps)) base.placedProps = ['shelf'];
+    if (!base.hatId) base.hatId = 'none';
+    if (!base.filterId) base.filterId = 'original';
+    if (!base.auraId) base.auraId = 'cyber_ring';
+    if (!base.roomId) base.roomId = 'loft';
+    if (!base.petId) base.petId = 'star_fox';
+    if (!Array.isArray(base.classicPurchaseHistory)) base.classicPurchaseHistory = [];
+    if (!Array.isArray(base.processedRequestIds)) base.processedRequestIds = [];
+    return base;
+  }
+
+  function getKidClassicStudioState(kidId) {
+    const kid = getKid(kidId);
+    const parsed = kid ? parseAvatarState(kid.avatar_state) : null;
+    return _normalizeClassicAvatarState(parsed);
+  }
+
+  function equipClassicStudioItem(kidId, category, itemId) {
     if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
     const kid = getKid(kidId);
     if (!kid) return { ok: false, reason: 'kid_not_found' };
-    const cost = Math.trunc(Number(amount));
-    if (!Number.isFinite(cost) || !Number.isInteger(cost) || cost <= 0) {
-      return { ok: false, reason: 'invalid_amount' };
+    const meta = CLASSIC_CATEGORY_META[category];
+    const list = CLASSIC_STUDIO_CATALOG[category];
+    if (!meta || !list) return { ok: false, reason: 'invalid_category' };
+    const item = list.find((x) => x.id === itemId);
+    if (!item) return { ok: false, reason: 'item_not_found' };
+    const av = getKidClassicStudioState(kidId);
+    if (!av[meta.ownedKey].includes(itemId)) {
+      return { ok: false, reason: 'not_owned', message: '아직 보유하지 않은 아이템이에요.' };
     }
-    if (canSync(kid.home_id)) {
-      return { ok: false, blocked: true, reason: 'sync_atomic_purchase_unsupported' };
-    }
-    const bal = getCoinBalance(kidId);
-    if (bal < cost) {
-      return { ok: false, reason: 'insufficient_balance', balance: bal, cost };
-    }
-    const snapCoinLen = state.coin.length;
+    const snapAvatar = kid.avatar_state;
     const snapQueueLen = queue.length;
-    const hp = getHomePref(kid.home_id);
-    const row = {
-      id: uid('coin'), home_id: kid.home_id, kid_id: kidId,
-      created_at: new Date().toISOString(), kind: 'cancel', delta: -cost,
-      ref_id: 'avatar_studio_spend', note: String(note || '아바타 비밀기지').trim(),
-      device: hp.deviceName || '우리 집 기기'
-    };
-    state.coin.push(row);
-    const saved = save([{ table: 'coin', row }], kid.home_id);
+    if (meta.isMulti) {
+      if (av.placedProps.includes(itemId)) av.placedProps = av.placedProps.filter((x) => x !== itemId);
+      else av.placedProps.push(itemId);
+    } else {
+      av[meta.equipKey] = itemId;
+    }
+    av.updatedAt = Date.now();
+    av.avatar_rev = (Number(av.avatar_rev) || 0) + 1;
+    kid.avatar_state = JSON.stringify(av);
+    kid.updated_at = new Date().toISOString();
+    const saved = save([{ table: 'kid', row: kid }], kid.home_id);
     if (!saved) {
-      state.coin.length = snapCoinLen;
+      kid.avatar_state = snapAvatar;
       queue.length = snapQueueLen;
       return { ok: false, reason: 'save_failed', rolledBack: true };
     }
-    return { ok: true, spent: cost, balanceAfter: getCoinBalance(kidId), coin: row };
+    return { ok: true, category, itemId, item, equipped: meta.isMulti ? av.placedProps.includes(itemId) : av[meta.equipKey] === itemId };
+  }
+
+  function purchaseClassicStudioItem(kidId, category, itemId, opts) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const meta = CLASSIC_CATEGORY_META[category];
+    const list = CLASSIC_STUDIO_CATALOG[category];
+    if (!meta || !list) return { ok: false, reason: 'invalid_category' };
+    const item = list.find((x) => x.id === itemId);
+    if (!item) return { ok: false, reason: 'item_not_found' };
+    if (item.price <= 0) return { ok: false, reason: 'not_paid_item' };
+
+    const reqId = (opts && opts.requestId) ? String(opts.requestId).trim() : '';
+    const lockKey = `${kidId}:classic:${category}:${itemId}:${reqId || 'default'}`;
+    if (_classicTxInFlight.has(lockKey)) {
+      return { ok: false, duplicate: true, reason: 'in_flight', message: '이미 결제가 진행 중이에요.' };
+    }
+    _classicTxInFlight.add(lockKey);
+    try {
+      const av = getKidClassicStudioState(kidId);
+      const evId = buildSeason90EventId('cbuy', kid.home_id, kidId, category, itemId);
+      if (reqId && av.processedRequestIds.includes(reqId)) {
+        return { ok: false, duplicate: true, reason: 'duplicate_request', message: '이미 처리된 구매 요청이에요.' };
+      }
+      if (av[meta.ownedKey].includes(itemId) || state.coin.some((c) => c.id === evId)) {
+        return { ok: false, duplicate: true, reason: 'already_owned', message: '이미 보유한 아이템이에요.' };
+      }
+      if (canSync(kid.home_id)) {
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        return {
+          ok: false, blocked: true,
+          reason: isOffline ? 'offline_sync_purchase_blocked' : 'sync_atomic_purchase_unsupported',
+          message: isOffline
+            ? '오프라인 상태에서는 동기화 가정의 유료 구매를 확정할 수 없어요. 잔액과 소유권은 그대로 유지됩니다.'
+            : '동기화 연결 가정에서는 다기기 동시 구매 충돌을 막기 위해 유료 구매가 차단됩니다. 보유 아이템 착용·미리보기는 그대로 사용할 수 있어요.'
+        };
+      }
+      const balance = getCoinBalance(kidId);
+      if (balance < item.price) {
+        return { ok: false, reason: 'insufficient_balance', balance, price: item.price, message: `코인이 부족해요 (${item.price}C 필요, 현재 ${balance}C)` };
+      }
+
+      const snapCoinLen = state.coin.length;
+      const snapAvatar = kid.avatar_state;
+      const snapQueueLen = queue.length;
+      const nowIso = new Date().toISOString();
+      const hp = getHomePref(kid.home_id);
+      const coinRow = {
+        id: evId, home_id: kid.home_id, kid_id: kidId,
+        created_at: nowIso, kind: 'classic_buy',
+        delta: -item.price, ref_id: `classic:${category}:${itemId}`,
+        note: `클래식 스튜디오: ${item.name}`, device: hp.deviceName || '우리 집 기기'
+      };
+      state.coin.push(coinRow);
+      av[meta.ownedKey].push(itemId);
+      if (!opts || opts.autoEquip !== false) {
+        if (meta.isMulti) {
+          if (!av.placedProps.includes(itemId)) av.placedProps.push(itemId);
+        } else {
+          av[meta.equipKey] = itemId;
+        }
+      }
+      av.classicPurchaseHistory.push({
+        requestId: reqId || evId,
+        kind: 'item',
+        category,
+        itemId,
+        name: item.name,
+        price: item.price,
+        at: nowIso
+      });
+      if (reqId) av.processedRequestIds.push(reqId);
+      av.updatedAt = Date.now();
+      av.avatar_rev = (Number(av.avatar_rev) || 0) + 1;
+      kid.avatar_state = JSON.stringify(av);
+      kid.updated_at = nowIso;
+
+      const saved = save([{ table: 'coin', row: coinRow }, { table: 'kid', row: kid }], kid.home_id);
+      if (!saved) {
+        state.coin.length = snapCoinLen;
+        kid.avatar_state = snapAvatar;
+        queue.length = snapQueueLen;
+        return { ok: false, reason: 'save_failed', rolledBack: true, message: '저장에 실패해 코인과 소유권을 원래대로 되돌렸어요.' };
+      }
+      return { ok: true, category, itemId, item, spent: item.price, balanceAfter: getCoinBalance(kidId), eventId: evId, requestId: reqId || evId };
+    } finally {
+      _classicTxInFlight.delete(lockKey);
+    }
+  }
+
+  function rollClassicStudioGacha(kidId, opts) {
+    if (isStorageWriteLocked()) return { ok: false, reason: 'storage_locked' };
+    const kid = getKid(kidId);
+    if (!kid) return { ok: false, reason: 'kid_not_found' };
+    const reqId = (opts && opts.requestId) ? String(opts.requestId).trim() : uid('gacha');
+    const lockKey = `${kidId}:gacha:${reqId}`;
+    if (_classicTxInFlight.has(lockKey)) {
+      return { ok: false, duplicate: true, reason: 'in_flight', message: '뽑기가 이미 진행 중이에요.' };
+    }
+    _classicTxInFlight.add(lockKey);
+    try {
+      const av = getKidClassicStudioState(kidId);
+      const evId = buildSeason90EventId('cgacha', kid.home_id, kidId, 'gacha', reqId);
+      if (av.processedRequestIds.includes(reqId) || state.coin.some((c) => c.id === evId)) {
+        return { ok: false, duplicate: true, reason: 'duplicate_request', message: '이미 처리된 뽑기 요청이에요.' };
+      }
+      const gachaCats = ['hats', 'filters', 'props', 'auras', 'pets'];
+      const pool = [];
+      gachaCats.forEach((cat) => {
+        const meta = CLASSIC_CATEGORY_META[cat];
+        CLASSIC_STUDIO_CATALOG[cat].forEach((item) => {
+          if (!av[meta.ownedKey].includes(item.id)) pool.push({ category: cat, meta, item });
+        });
+      });
+      if (!pool.length) {
+        return { ok: false, reason: 'all_owned', message: '모든 꾸미기 아이템과 펫을 이미 다 모았어요!' };
+      }
+      if (canSync(kid.home_id)) {
+        const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        return {
+          ok: false, blocked: true,
+          reason: isOffline ? 'offline_sync_purchase_blocked' : 'sync_atomic_purchase_unsupported',
+          message: isOffline
+            ? '오프라인 상태에서는 동기화 가정의 뽑기 결제를 확정할 수 없어요.'
+            : '동기화 연결 가정에서는 다기기 충돌 방지를 위해 뽑기 결제가 차단됩니다.'
+        };
+      }
+      const balance = getCoinBalance(kidId);
+      if (balance < CLASSIC_GACHA_PRICE) {
+        return { ok: false, reason: 'insufficient_balance', balance, price: CLASSIC_GACHA_PRICE, message: `뽑기에는 ${CLASSIC_GACHA_PRICE}C가 필요해요 (현재 ${balance}C)` };
+      }
+
+      const pickIdx = (opts && typeof opts.deterministicIndex === 'number')
+        ? Math.abs(Math.trunc(opts.deterministicIndex)) % pool.length
+        : Math.floor(Math.random() * pool.length);
+      const pick = pool[pickIdx];
+
+      const snapCoinLen = state.coin.length;
+      const snapAvatar = kid.avatar_state;
+      const snapQueueLen = queue.length;
+      const nowIso = new Date().toISOString();
+      const hp = getHomePref(kid.home_id);
+      const coinRow = {
+        id: evId, home_id: kid.home_id, kid_id: kidId,
+        created_at: nowIso, kind: 'classic_gacha',
+        delta: -CLASSIC_GACHA_PRICE, ref_id: `classic:gacha:${pick.category}:${pick.item.id}`,
+        note: `클래식 미스터리 뽑기: ${pick.item.name}`, device: hp.deviceName || '우리 집 기기'
+      };
+      state.coin.push(coinRow);
+      av[pick.meta.ownedKey].push(pick.item.id);
+      if (pick.meta.isMulti) {
+        if (!av.placedProps.includes(pick.item.id)) av.placedProps.push(pick.item.id);
+      } else {
+        av[pick.meta.equipKey] = pick.item.id;
+      }
+      av.classicPurchaseHistory.push({
+        requestId: reqId,
+        kind: 'gacha',
+        category: pick.category,
+        itemId: pick.item.id,
+        name: pick.item.name,
+        price: CLASSIC_GACHA_PRICE,
+        at: nowIso
+      });
+      av.processedRequestIds.push(reqId);
+      av.updatedAt = Date.now();
+      av.avatar_rev = (Number(av.avatar_rev) || 0) + 1;
+      kid.avatar_state = JSON.stringify(av);
+      kid.updated_at = nowIso;
+
+      const saved = save([{ table: 'coin', row: coinRow }, { table: 'kid', row: kid }], kid.home_id);
+      if (!saved) {
+        state.coin.length = snapCoinLen;
+        kid.avatar_state = snapAvatar;
+        queue.length = snapQueueLen;
+        return { ok: false, reason: 'save_failed', rolledBack: true, message: '저장에 실패해 뽑기를 원래대로 되돌렸어요.' };
+      }
+      return { ok: true, category: pick.category, itemId: pick.item.id, item: pick.item, spent: CLASSIC_GACHA_PRICE, balanceAfter: getCoinBalance(kidId), eventId: evId, requestId: reqId };
+    } finally {
+      _classicTxInFlight.delete(lockKey);
+    }
+  }
+
+  // v2.7.15 (Pillar A): Legacy studio direct coin spend is permanently blocked (Market #/k5 is the sole payment path)
+  function spendLegacyAvatarCoin(kidId, amount, note) {
+    const kid = getKid(kidId);
+    if (kid && canSync(kid.home_id)) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: 'sync_atomic_purchase_unsupported',
+        message: '동기화 가정에서는 유료 구매가 차단되며, 모든 유료 구매는 마켓(#/k5)에서만 진행할 수 있어요.'
+      };
+    }
+    return {
+      ok: false,
+      blocked: true,
+      reason: 'market_only_purchase',
+      message: '꾸미기 아이템 구매와 뽑기는 마켓(#/k5)에서만 진행할 수 있어요.'
+    };
+  }
+
+  function restoreObjectInPlace(target, snap) {
+    if (!target || !snap) return;
+    Object.keys(target).forEach((k) => {
+      if (!Object.prototype.hasOwnProperty.call(snap, k)) delete target[k];
+    });
+    Object.assign(target, snap);
   }
 
   function requestReward(rewardId, kidId) {
+    if (isStorageWriteLocked()) {
+      return {
+        ok: false,
+        reasonCode: 'storage_locked',
+        reason: '저장소 보호 잠금 상태라 신청을 저장할 수 없어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: false,
+        deliveryState: 'save_failed',
+        queuedCount: 0
+      };
+    }
     const kid = getKid(kidId);
     if (!kid) return { ok: false, reason: '프로필을 찾지 못했어요.' };
     const reward = state.reward.find((r) => r.id === rewardId && r.home_id === kid.home_id && !r.deleted && r.status !== 'deleted');
@@ -2925,51 +3448,135 @@
     const cap = Number(wk.weekly_reward_cap) || 2;
     if (getWeeklyRewardRequestCount(kidId) >= cap) return { ok: false, reason: `이번 주 신청 상한(${cap}건)을 다 썼어.` };
 
+    const rewardSnap = JSON.parse(JSON.stringify(reward));
     const nowIso = new Date().toISOString();
     reward.status = 'requested';
     reward.requested_by = kidId;
     reward.requested_at = nowIso;
     reward.requested_coin = price;
+    reward.request_id = reward.request_id || uid('req');
     reward.updated_at = nowIso;
-    save([{ table: 'reward', row: reward }], kid.home_id);
-    return { ok: true, reward };
+    const saved = save([{ table: 'reward', row: reward }], kid.home_id);
+    if (!saved) {
+      restoreObjectInPlace(reward, rewardSnap);
+      return {
+        ok: false,
+        reasonCode: 'save_failed',
+        reason: '기기에 신청을 저장하지 못했어요. 저장 공간을 확인한 뒤 다시 신청해 주세요.',
+        rolledBack: true,
+        deliveryState: 'save_failed',
+        queuedCount: 0
+      };
+    }
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+    const syncedHome = canSync(kid.home_id);
+    const queuedCount = queue.filter((q) => q.home_id === kid.home_id && q.table === 'reward' && q.row && q.row.id === reward.id).length;
+    const deliveryState = syncedHome ? (isOnline ? 'syncing' : 'offline_queued') : 'local_only';
+    return { ok: true, reward, deliveryState, queuedCount };
+  }
+
+  function isRewardSyncPending(homeId, rewardId) {
+    if (!homeId || !rewardId || !canSync(homeId)) return false;
+    return queue.some((q) => q && q.home_id === homeId && q.table === 'reward' && q.row && q.row.id === rewardId);
   }
 
   function approveReward(rewardId, homeId) {
-    if (isStorageWriteLocked()) return { ok: false, reason: '저장소 잠금 상태예요.' };
-    if (isChildPairedDevice(homeId)) return { ok: false, reason: '자녀 전용 기기에서는 보상을 승인할 수 없어요.' };
+    if (isStorageWriteLocked()) {
+      return {
+        ok: false,
+        reasonCode: 'storage_locked',
+        reason: '저장소 잠금 상태예요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: false
+      };
+    }
+    if (isChildPairedDevice(homeId)) return { ok: false, reasonCode: 'child_device', reason: '자녀 전용 기기에서는 보상을 승인할 수 없어요.' };
     const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId && !r.deleted);
-    if (!reward || reward.status !== 'requested') return { ok: false, reason: '승인 대기 중인 보상이 아니에요.' };
+    if (!reward || reward.status !== 'requested') return { ok: false, reasonCode: 'not_requested', reason: '승인 대기 중인 보상이 아니에요.' };
     const price = Math.abs(Number(reward.requested_coin || reward.price) || 0);
     const curBal = getCoinBalance(reward.requested_by);
     if (curBal < price) {
-      return { ok: false, reason: `현재 보유 코인(${curBal})이 가격(${price})보다 부족해 승인할 수 없어요.` };
+      return { ok: false, reasonCode: 'insufficient_coins', reason: `현재 보유 코인(${curBal})이 가격(${price})보다 부족해 승인할 수 없어요.` };
     }
+    const rewardSnap = JSON.parse(JSON.stringify(reward));
+    const prevCoinLen = state.coin.length;
     const nowIso = new Date().toISOString();
     reward.status = 'approved'; reward.approved_at = nowIso; reward.updated_at = nowIso;
     const hp = getHomePref(homeId);
-    const spendCoin = {
-      id: `coin_spend_${reward.id}_${Date.now().toString(36)}`,
+    const spendId = reward.request_id
+      ? `coin_spend_${reward.id}_${reward.request_id}`
+      : `coin_spend_${reward.id}_${Date.now().toString(36)}`;
+    const existingSpend = state.coin.find((c) => c && c.id === spendId);
+    const spendCoin = existingSpend || {
+      id: spendId,
       home_id: homeId, kid_id: reward.requested_by, created_at: nowIso,
       kind: 'spend', delta: -price,
       ref_id: reward.id, note: `마켓: ${reward.name}`, device: hp.deviceName || '부모 기기'
     };
-    state.coin.push(spendCoin);
-    save([{ table: 'reward', row: reward }, { table: 'coin', row: spendCoin }], homeId);
-    return { ok: true, reward };
+    const changedRows = [{ table: 'reward', row: reward }];
+    if (!existingSpend) {
+      state.coin.push(spendCoin);
+      changedRows.push({ table: 'coin', row: spendCoin });
+    }
+    const saved = save(changedRows, homeId);
+    if (!saved) {
+      restoreObjectInPlace(reward, rewardSnap);
+      state.coin.length = prevCoinLen;
+      return {
+        ok: false,
+        reasonCode: 'save_failed',
+        reason: '승인을 저장하지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: true
+      };
+    }
+    return { ok: true, reward, spendCoin };
   }
 
   function holdReward(rewardId, homeId) {
-    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
-    if (!reward) return null;
-    reward.status = 'open'; reward.requested_by = ''; reward.requested_at = ''; reward.updated_at = new Date().toISOString();
-    save([{ table: 'reward', row: reward }], homeId);
-    return reward;
+    if (isStorageWriteLocked()) {
+      return {
+        ok: false,
+        reasonCode: 'storage_locked',
+        reason: '저장소 잠금 상태예요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: false
+      };
+    }
+    if (isChildPairedDevice(homeId)) return { ok: false, reasonCode: 'child_device', reason: '자녀 전용 기기에서는 보상을 보류할 수 없어요.' };
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId && !r.deleted);
+    if (!reward) return { ok: false, reasonCode: 'not_found', reason: '보상 항목을 찾지 못했어요.' };
+    if (reward.status !== 'requested') return { ok: false, reasonCode: 'not_requested', reason: '승인 대기 중인 보상이 아니에요.' };
+    const rewardSnap = JSON.parse(JSON.stringify(reward));
+    reward.status = 'open';
+    reward.requested_by = '';
+    reward.requested_at = '';
+    reward.requested_coin = 0;
+    reward.request_id = '';
+    reward.updated_at = new Date().toISOString();
+    const saved = save([{ table: 'reward', row: reward }], homeId);
+    if (!saved) {
+      restoreObjectInPlace(reward, rewardSnap);
+      return {
+        ok: false,
+        reasonCode: 'save_failed',
+        reason: '반려(보류)를 저장하지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: true
+      };
+    }
+    return { ok: true, reward };
   }
 
   function resetRewardForNextWeek(rewardId, homeId) {
-    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId);
-    if (!reward) return null;
+    if (isStorageWriteLocked()) {
+      return {
+        ok: false,
+        reasonCode: 'storage_locked',
+        reason: '저장소 잠금 상태예요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: false
+      };
+    }
+    if (isChildPairedDevice(homeId)) return { ok: false, reasonCode: 'child_device', reason: '자녀 전용 기기에서는 보상을 다시 열 수 없어요.' };
+    const reward = state.reward.find((r) => r.id === rewardId && r.home_id === homeId && !r.deleted);
+    if (!reward) return { ok: false, reasonCode: 'not_found', reason: '보상 항목을 찾지 못했어요.' };
+    const rewardSnap = JSON.parse(JSON.stringify(reward));
     if (reward.requested_by && reward.requested_at && (reward.status === 'requested' || reward.status === 'approved' || reward.status === 'redeemed')) {
       if (!Array.isArray(reward.request_history)) reward.request_history = [];
       if (!reward.request_history.some((h) => h && h.kid_id === reward.requested_by && h.requested_at === reward.requested_at)) {
@@ -2977,9 +3584,24 @@
       }
       if (reward.request_history.length > 20) reward.request_history = reward.request_history.slice(-20);
     }
-    reward.status = 'open'; reward.requested_by = ''; reward.requested_at = ''; reward.requested_coin = 0; reward.approved_at = ''; reward.updated_at = new Date().toISOString();
-    save([{ table: 'reward', row: reward }], homeId);
-    return reward;
+    reward.status = 'open';
+    reward.requested_by = '';
+    reward.requested_at = '';
+    reward.requested_coin = 0;
+    reward.request_id = '';
+    reward.approved_at = '';
+    reward.updated_at = new Date().toISOString();
+    const saved = save([{ table: 'reward', row: reward }], homeId);
+    if (!saved) {
+      restoreObjectInPlace(reward, rewardSnap);
+      return {
+        ok: false,
+        reasonCode: 'save_failed',
+        reason: '다음 주 재오픈을 저장하지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.',
+        rolledBack: true
+      };
+    }
+    return { ok: true, reward };
   }
 
 
@@ -3179,6 +3801,30 @@
     // P0-4 & P1 (v2.7.5): ALWAYS preserve & merge season90 namespace so K6 avatar.html saves never wipe Season 90 state or revert activePreset/weeklyAdjustment
     const ledgerPurchased = getKidLedgerPurchasedSkus(kidId);
     const incForMerge = Object.assign({}, inc);
+    // v2.7.15 (Pillar A): Preserve authoritative Market-granted classic ownership & purchase history; never allow Studio to self-grant paid items
+    const curNormClassic = _normalizeClassicAvatarState(cur);
+    Object.keys(CLASSIC_CATEGORY_META).forEach((cat) => {
+      const m = CLASSIC_CATEGORY_META[cat];
+      const freeIds = new Set(CLASSIC_STUDIO_CATALOG[cat].filter((x) => x.price <= 0).map((x) => x.id));
+      m.defaults.forEach((dId) => freeIds.add(dId));
+      const allowed = new Set([...curNormClassic[m.ownedKey], ...freeIds]);
+      const mergedOwned = Array.from(new Set(curNormClassic[m.ownedKey].slice()));
+      if (Array.isArray(incForMerge[m.ownedKey])) {
+        incForMerge[m.ownedKey].forEach((id) => {
+          if (allowed.has(id) && !mergedOwned.includes(id)) mergedOwned.push(id);
+        });
+      }
+      incForMerge[m.ownedKey] = mergedOwned;
+      if (m.isMulti) {
+        if (Array.isArray(incForMerge.placedProps)) {
+          incForMerge.placedProps = incForMerge.placedProps.filter((id) => mergedOwned.includes(id));
+        }
+      } else if (incForMerge[m.equipKey] && !mergedOwned.includes(incForMerge[m.equipKey])) {
+        incForMerge[m.equipKey] = curNormClassic[m.equipKey];
+      }
+    });
+    incForMerge.classicPurchaseHistory = curNormClassic.classicPurchaseHistory.slice();
+    incForMerge.processedRequestIds = curNormClassic.processedRequestIds.slice();
     if (cur.season90 && incForMerge.season90 && typeof incForMerge.season90 === 'object') {
       const curS90Norm = normalizeSeason90SubState(cur.season90);
       const incS90Copy = Object.assign({}, incForMerge.season90);
@@ -3438,6 +4084,8 @@
       appliedWeeklyAdjustmentIds: [],
       weeklyAdjEffects: {},
       manualMissionEdits: {},
+      missionRequiredMap: {},
+      reopenedCards: {},
       stampsByDate: {},
       activePreset: null
     };
@@ -3559,6 +4207,34 @@
           active: Boolean(me.active),
           deleted: Boolean(me.deleted),
           updatedAt: String(me.updatedAt || '')
+        };
+      });
+    }
+    if (raw.missionRequiredMap && typeof raw.missionRequiredMap === 'object' && !Array.isArray(raw.missionRequiredMap)) {
+      Object.keys(raw.missionRequiredMap).forEach((mid) => {
+        const mr = raw.missionRequiredMap[mid];
+        if (!mid) return;
+        if (typeof mr === 'boolean') {
+          base.missionRequiredMap[mid] = { required: mr, updatedAt: '' };
+        } else if (mr && typeof mr === 'object' && typeof mr.required === 'boolean') {
+          base.missionRequiredMap[mid] = {
+            required: mr.required,
+            updatedAt: String(mr.updatedAt || '')
+          };
+        }
+      });
+    }
+    if (raw.reopenedCards && typeof raw.reopenedCards === 'object' && !Array.isArray(raw.reopenedCards)) {
+      Object.keys(raw.reopenedCards).forEach((cid) => {
+        const rc = raw.reopenedCards[cid];
+        if (!cid || !rc || typeof rc !== 'object') return;
+        const d = String(rc.date || '').trim();
+        const rAt = String(rc.reopenedAt || '').trim();
+        if (!isValidLocalDateStr(d) || !rAt) return;
+        base.reopenedCards[cid] = {
+          date: d,
+          reopenedAt: rAt,
+          skippedAt: String(rc.skippedAt || '')
         };
       });
     }
@@ -3866,6 +4542,42 @@
         }
       });
 
+      const mergedMissionRequiredMap = {};
+      const allReqMids = new Set([
+        ...Object.keys(sLoc.missionRequiredMap || {}),
+        ...Object.keys(sRem.missionRequiredMap || {})
+      ]);
+      Array.from(allReqMids).sort().forEach((mid) => {
+        const rLoc = sLoc.missionRequiredMap && sLoc.missionRequiredMap[mid];
+        const rRem = sRem.missionRequiredMap && sRem.missionRequiredMap[mid];
+        if (rLoc && !rRem) mergedMissionRequiredMap[mid] = Object.assign({}, rLoc);
+        else if (!rLoc && rRem) mergedMissionRequiredMap[mid] = Object.assign({}, rRem);
+        else if (rLoc && rRem) {
+          const tLoc = Date.parse(rLoc.updatedAt || '') || 0;
+          const tRem = Date.parse(rRem.updatedAt || '') || 0;
+          if (tRem !== tLoc) mergedMissionRequiredMap[mid] = Object.assign({}, tRem > tLoc ? rRem : rLoc);
+          else mergedMissionRequiredMap[mid] = Object.assign({}, newerIsIncoming ? rRem : rLoc);
+        }
+      });
+
+      const mergedReopenedCards = {};
+      const allReopenCids = new Set([
+        ...Object.keys(sLoc.reopenedCards || {}),
+        ...Object.keys(sRem.reopenedCards || {})
+      ]);
+      Array.from(allReopenCids).sort().forEach((cid) => {
+        const cLoc = sLoc.reopenedCards && sLoc.reopenedCards[cid];
+        const cRem = sRem.reopenedCards && sRem.reopenedCards[cid];
+        if (cLoc && !cRem) mergedReopenedCards[cid] = Object.assign({}, cLoc);
+        else if (!cLoc && cRem) mergedReopenedCards[cid] = Object.assign({}, cRem);
+        else if (cLoc && cRem) {
+          const tLoc = Date.parse(cLoc.reopenedAt || '') || 0;
+          const tRem = Date.parse(cRem.reopenedAt || '') || 0;
+          if (tRem !== tLoc) mergedReopenedCards[cid] = Object.assign({}, tRem > tLoc ? cRem : cLoc);
+          else mergedReopenedCards[cid] = Object.assign({}, newerIsIncoming ? cRem : cLoc);
+        }
+      });
+
       merged.season90 = {
         optedIn: Boolean(sLoc.optedIn || sRem.optedIn),
         startDate: startDates[0] || '',
@@ -3885,6 +4597,8 @@
         appliedWeeklyAdjustmentIds: Array.from(appliedAdjSet).sort(),
         weeklyAdjEffects: mergedWeeklyAdjEffects,
         manualMissionEdits: mergedManualMissionEdits,
+        missionRequiredMap: mergedMissionRequiredMap,
+        reopenedCards: mergedReopenedCards,
         stampsByDate: stamps,
         activePreset: mergedActivePreset
       };
@@ -4463,7 +5177,16 @@
       return { ok: false, reason: 'not_paid_item' };
     }
     const s90 = getKidSeason90State(kidId);
+    const reqId = (opts && opts.requestId) ? String(opts.requestId).trim() : '';
+    const s90LockKey = `${kidId}:s90:${sku}:${reqId || 'default'}`;
+    if (_classicTxInFlight.has(s90LockKey)) {
+      return { ok: false, duplicate: true, reason: 'in_flight', message: '이미 결제가 진행 중이에요.' };
+    }
     const evId = buildSeason90EventId('buy', kid.home_id, kidId, 'season90', sku);
+    const avForReq = getKidClassicStudioState(kidId);
+    if (reqId && avForReq.processedRequestIds.includes(reqId)) {
+      return { ok: false, duplicate: true, reason: 'duplicate_request', message: '이미 처리된 구매 요청이에요.' };
+    }
     if (s90.ownedSkus.includes(sku) || state.coin.some((c) => c.id === evId)) {
       return { ok: false, duplicate: true, reason: 'already_owned', message: '이미 보유한 아이템이에요.' };
     }
@@ -4509,6 +5232,11 @@
       s90.equippedMeta[item.slot] = { sku, updatedAt: Date.now() };
     }
     writeKidSeason90StateInMemory(kidId, s90);
+    if (reqId) {
+      const avAfter = _normalizeClassicAvatarState(parseAvatarState(kid.avatar_state));
+      if (!avAfter.processedRequestIds.includes(reqId)) avAfter.processedRequestIds.push(reqId);
+      kid.avatar_state = JSON.stringify(avAfter);
+    }
 
     const saved = save([{ table: 'coin', row: coinRow }, { table: 'kid', row: kid }], kid.home_id);
     if (!saved) {
@@ -4517,7 +5245,7 @@
       queue.length = snapQueueLen;
       return { ok: false, reason: 'save_failed', rolledBack: true };
     }
-    return { ok: true, sku, item, spent: item.price, balanceAfter: getCoinBalance(kidId), eventId: evId };
+    return { ok: true, sku, item, spent: item.price, balanceAfter: getCoinBalance(kidId), eventId: evId, requestId: reqId || evId };
   }
 
   function purchaseSeason90Item(kidId, sku, opts) {
@@ -4848,6 +5576,61 @@
         : `72C 대표 찜 기준 약 ${sampleGoalWeeks}주 (주간 획득의 60% 저축 가정)`
     };
     const missedDayPolicy = `주 ${schedOv.effectiveDays.length}일 중 ${schedOv.effectiveRecognizedDaysGoal}일 인정 · 놓친 날 벌점 없음(다른 날 자율 보충 가능, 코인 상한·활동일 집계와 분리, 부모 개입 최소)`;
+
+    // v2.7.15 (Pillar C): Compute exact today-kept vs next-scheduled-day volume for BOTH keep_existing & switch_recommended
+    const todayStr = formatDateLocal(new Date());
+    const todayExistingCards = state.day_card.filter((dc) => dc.home_id === homeId && dc.kid_id === kidId && dc.date === todayStr && !dc.deleted);
+    const baseStartDt = parseDateLocal(todayStr);
+    if (todayExistingCards.length > 0) baseStartDt.setDate(baseStartDt.getDate() + 1);
+    const effectiveJsDays = new Set(schedOv.effectiveDays.map((d) => (Number(d) === 7 ? 0 : Number(d))));
+    let effDt = new Date(baseStartDt.getTime());
+    for (let i = 0; i < 14; i++) {
+      if (effectiveJsDays.has(effDt.getDay())) break;
+      effDt.setDate(effDt.getDate() + 1);
+    }
+    const effectiveStartDate = formatDateLocal(effDt);
+    const effectiveStartWeekday = dayNames[effDt.getDay()] || '';
+    const effectiveStartLabel = `${effectiveStartDate} (${effectiveStartWeekday})`;
+    const effDayKey = getDayKey(effDt);
+
+    const activeExistingMissions = existingMissions.filter((em) => !em.deleted && em.active);
+    const existingMatchedIds = new Set(items.filter((it) => it.existingId).map((it) => it.existingId));
+    const keptOtherMissions = activeExistingMissions.filter((em) => {
+      if (existingMatchedIds.has(em.id)) return false;
+      const dKeys = String(em.days || '').split(',').map((s) => s.trim()).filter(Boolean);
+      return dKeys.includes(effDayKey);
+    });
+    const presetMissionsList = items.map((it) => ({
+      title: it.incoming.title,
+      minutes: Number(it.incoming.minutes) || 15,
+      required: it.incoming.required !== false
+    }));
+    const summarizeList = (arr) => ({
+      totalCards: arr.length,
+      totalMinutes: arr.reduce((s, x) => s + (Number(x.minutes) || 0), 0),
+      requiredCount: arr.filter((x) => x.required !== false).length,
+      optionalCount: arr.filter((x) => x.required === false).length
+    });
+    const nextDaySwitchRecommended = Object.assign(
+      { date: effectiveStartDate, weekday: effectiveStartWeekday, label: effectiveStartLabel, deactivatedCount: activeExistingMissions.filter((em) => !existingMatchedIds.has(em.id)).length },
+      summarizeList(presetMissionsList)
+    );
+    const combinedKeepList = [
+      ...keptOtherMissions.map((em) => ({ title: em.title, minutes: Number(em.minutes) || 15, required: em.required !== false })),
+      ...presetMissionsList
+    ];
+    const nextDayKeepExisting = Object.assign(
+      { date: effectiveStartDate, weekday: effectiveStartWeekday, label: effectiveStartLabel, keptExistingOnDayCount: keptOtherMissions.length },
+      summarizeList(combinedKeepList)
+    );
+    const todayKeptSummary = {
+      date: todayStr,
+      cardCount: todayExistingCards.length,
+      totalMinutes: todayExistingCards.reduce((s, c) => s + (Number(c.minutes) || 0), 0),
+      requiredCount: todayExistingCards.filter((c) => c.required !== false).length,
+      optionalCount: todayExistingCards.filter((c) => c.required === false).length
+    };
+
     return {
       ok: true,
       homeId,
@@ -4866,7 +5649,12 @@
       rewardPlan: preset.settings.rewardPlan,
       parentReport: preset.settings.parentReport,
       items,
-      preservedExistingCount
+      preservedExistingCount,
+      effectiveStartDate,
+      effectiveStartLabel,
+      todayKeptSummary,
+      nextDayKeepExisting,
+      nextDaySwitchRecommended
     };
   }
 
@@ -5018,6 +5806,15 @@
         updatedAt: nowIso,
         updatedAtMs: Date.now()
       };
+      if (!s90.missionRequiredMap || typeof s90.missionRequiredMap !== 'object') s90.missionRequiredMap = {};
+      changed.forEach((entry) => {
+        if (entry && entry.table === 'mission' && entry.row && entry.row.id && typeof entry.row.required === 'boolean') {
+          s90.missionRequiredMap[entry.row.id] = {
+            required: entry.row.required,
+            updatedAt: String(entry.row.updated_at || nowIso)
+          };
+        }
+      });
       writeKidSeason90StateInMemory(kidId, s90);
       changed.push({ table: 'kid', row: kid });
 
@@ -5039,6 +5836,9 @@
         preservedExistingCount: applyMode === 'switch_recommended' ? 0 : preview.preservedExistingCount,
         preservedTodayCardCount,
         scheduleEffectiveFrom: preservedTodayCardCount > 0 ? 'next_scheduled_day' : 'today',
+        effectiveStartDate: preview.effectiveStartDate,
+        effectiveStartLabel: preview.effectiveStartLabel,
+        expectedNextDayVolume: applyMode === 'switch_recommended' ? preview.nextDaySwitchRecommended : preview.nextDayKeepExisting,
         softDeactivatedCount, reactivatedCount
       };
     } catch (err) {
@@ -5434,7 +6234,7 @@
     getHome, getKid, getHomeKids, getVisibleHomeKids,
     createHome, addKidToHome, deleteKidFromHome, deleteHome,
     encodePairCode, applyPairCode,
-    getSyncStatus, canSync,
+    getSyncStatus, getQueueCount, canSync,
     formatDateLocal, formatDateTimeShort, getWeekStartStr, getWeekRangeLabel,
     isSaturday, isSunday, ensureCurrentWeek, ensureTodayCards, getTodayCards: ensureTodayCards,
     getCoinBalance, getTodayCoins, getWeekMissionCount, getWeekCoins, getHomeWeekTotal,
@@ -5442,7 +6242,8 @@
     appendParentCoin, updateCard, completeCard, completeMinimum,
     setCardStatusByParent, cancelTodayMinimum, resetKidTodayProgress, setKidCoinBalance, resetKidAllProgress,
     parseAvatarState, saveKidAvatarState, getKidStreak, getKidWeekStamps, hasDemoHomes, hasRealHomes, removeDemoHomes,
-    requestReward, approveReward, holdReward, resetRewardForNextWeek,
+    requestReward,
+    isRewardSyncPending, approveReward, holdReward, resetRewardForNextWeek,
     submitCardForReview, approveCardReview, rejectCardReview, deleteMission, updateReward, deleteReward, setKidPraise,
     exportBackupJson, importBackupJson, healNegativeCoinBalances,
     getStorageHealth, retryLoadLocal, retrySaveLocal, inspectCorruptedRecovery, exportRawCorruptedBackup, clearCorruptedLock,
@@ -5455,10 +6256,10 @@
     computeAllowedSeason90Earn, getSeason90ElapsedWeek, getFavoriteGoalPaceEta,
     grantSeason90Reward, getStarterFreeStatus, claimStarterFreeReward,
     equipSeason90Item, unequipSeason90Slot, setFavoriteSeason90Goal,
-    purchaseSeason90Item, spendLegacyAvatarCoin, previewCardReviewGrant, isMinimumDoneToday, getSeason90DayStatus, getFreeMilestoneChoiceStatus, claimFreeMilestoneChoice, retryPendingTxRecovery,
+    purchaseSeason90Item, spendLegacyAvatarCoin, getClassicStudioCatalog, getKidClassicStudioState, equipClassicStudioItem, purchaseClassicStudioItem, rollClassicStudioGacha, reopenSkippedCard, previewCardReviewGrant, isMinimumDoneToday, getSeason90DayStatus, getFreeMilestoneChoiceStatus, claimFreeMilestoneChoice, retryPendingTxRecovery,
     validateSeason90Preset, previewSeason90Preset, applySeason90Preset,
     getWeeklyParentReport, previewWeeklyAdjustment, applyWeeklyAdjustment,
-    applyPendingWeeklyAdjustmentsIfDue, mergeSeason90AvatarStates, reconcileWeeklyAdjustmentMissions,
+    applyPendingWeeklyAdjustmentsIfDue, mergeSeason90AvatarStates, reconcileWeeklyAdjustmentMissions, reconcileSyncedMetadata,
     hasPendingTxJournal
   };
 })(window);

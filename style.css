@@ -1825,3 +1825,48 @@ details.sibling-fold[open] summary::after {
   .s90-starter-choices { grid-template-columns:1fr; }
   .s90-card { padding:12px; }
 }
+
+/* ===== v2.7.16 Mobile Nav Clearance & Modal Scroll/Zoom Reachability ===== */
+.screen.active {
+  padding-bottom: calc(28px + env(safe-area-inset-bottom));
+}
+.app-shell {
+  padding-bottom: calc(124px + env(safe-area-inset-bottom));
+}
+.modal-backdrop {
+  overflow-y: auto;
+  align-items: safe center;
+  padding: 12px 12px calc(24px + env(safe-area-inset-bottom));
+  overscroll-behavior: contain;
+}
+.modal-card {
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  margin: auto;
+  padding-bottom: calc(28px + env(safe-area-inset-bottom));
+}
+.modal-card:focus {
+  outline: none;
+}
+#tm-recovery-pin-modal {
+  overflow-y: auto;
+  align-items: safe center;
+  padding: 12px 12px calc(24px + env(safe-area-inset-bottom));
+}
+#tm-recovery-pin-modal > div {
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: auto;
+}
+@media (max-width: 480px) {
+  .app-shell {
+    padding-bottom: calc(136px + env(safe-area-inset-bottom));
+  }
+  .modal-card {
+    max-height: calc(100dvh - 16px);
+    padding: 18px 14px calc(28px + env(safe-area-inset-bottom));
+  }
+}
