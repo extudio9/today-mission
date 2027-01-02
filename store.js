@@ -1704,10 +1704,18 @@
   }
 
   function addKidToHome(homeId, opts) {
+    if (isStorageWriteLocked()) return null;
     const stage = STAGE_PRESETS[opts.stage || 'elem_low'] || STAGE_PRESETS.elem_low;
     const theme = THEME_PRESETS.find((t) => t.color === opts.color) || THEME_PRESETS[0];
     const nowIso = new Date().toISOString();
     const kidId = uid('k');
+    const snapKidLen = state.kid.length;
+    const snapMissionLen = state.mission.length;
+    const snapQueueLen = queue.length;
+    const existingWk = state.week.find((w) => w.home_id === homeId && w.week_id === getWeekStartStr(new Date()));
+    const snapWk = existingWk ? Object.assign({}, existingWk) : null;
+    const snapWeekLen = state.week.length;
+
     const kidRow = {
       id: kidId, home_id: homeId,
       name: (opts.name || '아이').trim(),
@@ -1721,10 +1729,27 @@
       level_names: stage.level_names.slice(),
       is_young: stage.is_young, updated_at: nowIso
     };
+    const joint = opts.joint && Array.isArray(opts.joint.cards) && opts.joint.cards.length ? opts.joint : null;
+    const jointDays = joint && Array.isArray(joint.days) && joint.days.length ? joint.days : ['mon', 'tue', 'wed', 'thu', 'fri'];
+    const jointMins = joint ? Math.max(5, Number(joint.mins) || 10) : 10;
+    const initialMissions = joint
+      ? joint.cards.map((title) => ({
+          title: String(title || '').trim(),
+          detail: '함께 정한 첫 카드',
+          minutes: jointMins,
+          coin: 1,
+          days: jointDays.join(',')
+        })).filter((m) => m.title)
+      : stage.missions;
+    if (joint && initialMissions.length) {
+      kidRow.blocks_per_day = initialMissions.length;
+      kidRow.min_minutes = Math.min(5, jointMins);
+      kidRow.min_label = '내가 고른 일 5분만 해 보기';
+    }
     state.kid.push(kidRow);
 
     const changed = [{ table: 'kid', row: kidRow }];
-    stage.missions.forEach((m, idx) => {
+    initialMissions.forEach((m, idx) => {
       const mRow = {
         id: uid('m'), home_id: homeId, kid_id: kidId,
         title: m.title, detail: m.detail, minutes: m.minutes, coin: m.coin,
@@ -1736,17 +1761,34 @@
 
     const wk = ensureCurrentWeek(homeId);
     if (getHomeKids(homeId).length > 1) {
-      wk.goal = (Number(wk.goal) || 12) + kidRow.blocks_per_day * 4;
+      wk.goal = (Number(wk.goal) || 12) + kidRow.blocks_per_day * (joint ? Math.min(4, jointDays.length) : 4);
       wk.updated_at = nowIso;
       changed.push({ table: 'week', row: wk });
     }
 
+    let saved = false;
     _internalAutomatedMissionSave = true;
-    try { save(changed, homeId); } finally { _internalAutomatedMissionSave = false; }
+    try { saved = save(changed, homeId); } finally { _internalAutomatedMissionSave = false; }
+    if (!saved) {
+      state.kid.length = snapKidLen;
+      state.mission.length = snapMissionLen;
+      state.week.length = snapWeekLen;
+      if (existingWk && snapWk) Object.assign(existingWk, snapWk);
+      queue.length = snapQueueLen;
+      return null;
+    }
     return kidRow;
   }
 
   function createHome(opts) {
+    if (isStorageWriteLocked()) return null;
+    const snapHomeLen = state.home.length;
+    const snapWeekLen = state.week.length;
+    const snapRewardLen = state.reward.length;
+    const snapKidLen = state.kid.length;
+    const snapMissionLen = state.mission.length;
+    const snapQueueLen = queue.length;
+
     const nowIso = new Date().toISOString();
     const homeId = uid('h');
     const childName = (opts.childName || '아이').trim();
@@ -1756,9 +1798,11 @@
 
     const weekStart = getWeekStartStr(new Date());
     const stage = STAGE_PRESETS[opts.stage || 'elem_low'] || STAGE_PRESETS.elem_low;
+    const joint = opts.joint && Array.isArray(opts.joint.cards) && opts.joint.cards.length ? opts.joint : null;
+    const jointDaysLen = joint && Array.isArray(joint.days) && joint.days.length ? joint.days.length : 4;
     const wkRow = {
       id: `w_${weekStart}_${homeId}`, week_id: weekStart, home_id: homeId,
-      start_date: weekStart, goal: stage.blocks_per_day * 4,
+      start_date: weekStart, goal: joint ? joint.cards.length * Math.min(4, jointDaysLen) : stage.blocks_per_day * 4,
       reward_text: '주말 우리 집 가족 보상', weekly_reward_cap: 2, updated_at: nowIso
     };
     state.week.push(wkRow);
@@ -1798,12 +1842,26 @@
     if (recStr) prefPatch.recoveryCodeHash = hashSecret(homeId, recStr);
     _updateHomePrefInternal(homeId, prefPatch);
 
-    save([{ table: 'home', row: homeRow }, { table: 'week', row: wkRow }, ...defaultRewards], homeId);
-
-    const firstKid = addKidToHome(homeId, {
+    const okHome = save([{ table: 'home', row: homeRow }, { table: 'week', row: wkRow }, ...defaultRewards], homeId);
+    const firstKid = okHome ? addKidToHome(homeId, {
+      joint: opts.joint,
       name: childName, grade: opts.grade || stage.grade, stage: opts.stage || 'elem_low',
       avatar: opts.avatar || '🌟', color: opts.color || THEME_PRESETS[0].color
-    });
+    }) : null;
+
+    if (!okHome || !firstKid) {
+      state.home.length = snapHomeLen;
+      state.week.length = snapWeekLen;
+      state.reward.length = snapRewardLen;
+      state.kid.length = snapKidLen;
+      state.mission.length = snapMissionLen;
+      queue.length = snapQueueLen;
+      if (localPref.homePrefs && localPref.homePrefs[homeId]) {
+        delete localPref.homePrefs[homeId];
+        try { saveAuthPref(); } catch (_) {}
+      }
+      return null;
+    }
 
     return { home: homeRow, kid: firstKid };
   }
@@ -2239,6 +2297,7 @@
       const s90 = getKidSeason90State(kid.id);
       const reqMap = (s90 && s90.missionRequiredMap && typeof s90.missionRequiredMap === 'object') ? s90.missionRequiredMap : {};
       const reopenMap = (s90 && s90.reopenedCards && typeof s90.reopenedCards === 'object') ? s90.reopenedCards : {};
+      const parentUndoMap = (s90 && s90.parentUndos && typeof s90.parentUndos === 'object') ? s90.parentUndos : {};
 
       const missionById = new Map();
       (Array.isArray(state.mission) ? state.mission : []).forEach((m) => {
@@ -2284,9 +2343,121 @@
             }
           }
         }
+        // P0 (v2.7.19): Apply explicit parent undo ONLY when linked to target completion timestamp & coin ledger
+        // Stale planned cards NEVER have a valid parentUndo newer than done/pending_review, so they never overwrite completion.
+        if (c.status === 'done' || c.status === 'pending_review') {
+          let pu = parentUndoMap[c.id];
+          // Older devices can strip parentUndos. Only a matching, fully reversed
+          // latest award can establish a missing paid undo. Never infer from balance.
+          if (!pu && c.status === 'done') {
+            const awards = getCardEarnRows(kid.id, c.id);
+            const last = awards[awards.length - 1];
+            if (last && last.home_id === c.home_id && getNetCoinsForRef(kid.id, c.id) === 0) {
+              const key = buildCardUndoCoinId(c.home_id, kid.id, c.date, last.id);
+              const reversal = state.coin.find(row => row && row.id === key &&
+                row.ref_id === c.id && row.home_id === c.home_id && row.kid_id === kid.id &&
+                row.kind === 'cancel' && Number(row.delta) === -Number(last.delta));
+              if (reversal && Date.parse(reversal.created_at) >= Date.parse(last.created_at)) {
+                pu = {date:c.date, targetStatus:'planned', undoneAt:reversal.created_at, offsetCoinId:key};
+              }
+            }
+          }
+          if (pu && pu.date === c.date && pu.undoneAt) {
+            const undoTs = Date.parse(pu.undoneAt) || 0;
+            const doneTs = Math.max(Date.parse(c.ended_at || '') || 0, Date.parse(c.updated_at || '') || 0);
+            const ledgerLinked = !pu.offsetCoinId || (Array.isArray(state.coin) && state.coin.some((co) => co && co.id === pu.offsetCoinId));
+            const cardEarns = getCardEarnRows(kid.id, c.id);
+            const latestEarn = cardEarns.length ? cardEarns[cardEarns.length - 1] : null;
+            const roundMatches = !pu.targetEarnId || !latestEarn || (String(latestEarn.id) === String(pu.targetEarnId));
+            const isNewer = (undoTs > doneTs) || (undoTs === doneTs && String(pu.undoneAt) > String(c.ended_at || c.updated_at || ''));
+            if (isNewer && ledgerLinked && roundMatches) {
+              if ((Date.parse(pu.reviewAt) || 0) > undoTs) {
+                c.status = 'pending_review';
+                c.flipped = true;
+                c.ended_at = pu.reviewAt;
+                c.paused_at = '';
+                c.elapsed_sec = pu.reviewElapsed || 0;
+                c.updated_at = pu.reviewAt;
+              } else if (pu.targetStatus === 'running') {
+                c.status = 'running';
+                c.flipped = true;
+                c.ended_at = '';
+                c.paused_at = '';
+                if (!c.started_at) c.started_at = pu.undoneAt;
+                c.updated_at = pu.undoneAt;
+              } else {
+                c.status = 'planned';
+                c.flipped = false;
+                c.started_at = '';
+                c.ended_at = '';
+                c.paused_at = '';
+                c.elapsed_sec = 0;
+                c.updated_at = pu.undoneAt;
+              }
+              touched++;
+            }
+          }
+        }
       });
     });
     return touched;
+  }
+
+  // Older clients normalize season90 but preserve other top-level avatar properties.
+  // Keep a lossless compact copy in transport only. Never make synthetic coin rows.
+  function encodeSyncAvatar(kid) {
+    const av = parseAvatarState(kid.avatar_state);
+    if (!av || !av.season90) return kid.avatar_state;
+    const season = av.season90;
+    const history = [];
+    for (const [id, u] of Object.entries(season.parentUndos || {})) {
+      const round = u.earnRound || 1;
+      const earned = buildSeason90EventId('earn', kid.home_id, kid.id, u.date, round > 1 ? id + '_r' + round : id);
+      const offset = buildCardUndoCoinId(kid.home_id, kid.id, u.date, earned);
+      const time = str => str && Number.isFinite(Date.parse(str)) && new Date(str).toISOString() === str ? Date.parse(str) : str || '';
+      history.push([id, u.date, u.targetStatus === 'running' ? 1 : 0, time(u.undoneAt), time(u.targetDoneAt),
+        u.targetEarnId === earned ? round : u.targetEarnId || '', u.offsetCoinId === offset ? 1 : u.offsetCoinId || '', u.adjustCoin === false ? 0 : 1, ...(u.reviewAt ? [time(u.reviewAt),u.reviewElapsed] : [])]);
+    }
+    const req = season.missionRequiredMap || {}, retry = season.reopenedCards || {};
+    if (!history.length && !Object.keys(req).length && !Object.keys(retry).length) return kid.avatar_state;
+    const result = Object.assign({}, av, {missionSyncV1:[history,req,retry]});
+    let json = JSON.stringify(result);
+    if (json.length > 43000) {
+      result.season90 = Object.assign({},season,{parentUndos:{}});
+      json = JSON.stringify(result);
+    }
+    return json;
+  }
+
+  function decodeSyncAvatar(kid) {
+    const av = parseAvatarState(kid.avatar_state);
+    if (!av || !av.missionSyncV1) return;
+    const [history,required,reopened] = av.missionSyncV1;
+    if (!Array.isArray(history)) throw Error('Invalid mission history');
+    const season = av.season90 || (av.season90 = {});
+    const undos = new Map(Object.entries(season.parentUndos || {}));
+    const iso = t => typeof t === 'number' ? new Date(t).toISOString() : t;
+    for (const [id,date,running,when,done,award,offset,adjust,review,seconds] of history) {
+      if (!id || !isValidLocalDateStr(date) || !Number.isFinite(Date.parse(iso(when)))) throw Error('Invalid mission decision');
+      const current = undos.get(id);
+      if (current && Date.parse(current.undoneAt) >= Date.parse(iso(when))) continue;
+      const targetEarnId = typeof award === 'number'
+        ? buildSeason90EventId('earn', kid.home_id, kid.id, date, award > 1 ? id + '_r' + award : id) : award;
+      undos.set(id,{cardId:id,date,targetStatus:running?'running':'planned',undoneAt:iso(when),targetDoneAt:iso(done),
+        targetEarnId,earnRound:targetEarnId ? parseCardEarnRound(targetEarnId) : 0,
+        offsetCoinId:offset === 1 ? buildCardUndoCoinId(kid.home_id,kid.id,date,targetEarnId) : offset,adjustCoin:!!adjust,...(review ? {reviewAt:iso(review),reviewElapsed:seconds} : {})});
+    }
+    season.parentUndos = Object.fromEntries(undos);
+    for (const [field,rows,key] of [['missionRequiredMap',required,'updatedAt'],['reopenedCards',reopened,'reopenedAt']]) {
+      const merged = new Map(Object.entries(season[field] || {}));
+      for (const [id,value] of Object.entries(rows || {})) {
+        const existing = merged.get(id);
+        if (!existing || Date.parse(value[key]) > (Date.parse(existing[key]) || 0)) merged.set(id,value);
+      }
+      season[field] = Object.fromEntries(merged);
+    }
+    delete av.missionSyncV1;
+    kid.avatar_state = JSON.stringify(av);
   }
 
   async function sync(homeId) {
@@ -2310,7 +2481,7 @@
       if (!pullJson.ok) throw new Error(pullJson.error || 'pull failed');
 
       const remoteByTable = {};
-      const syncTables = ['home', 'kid', 'mission', 'day_card', 'coin', 'reward', 'week', 'review', 'buddy'];
+      const syncTables = ['home', 'kid', 'mission', 'coin', 'day_card', 'reward', 'week', 'review', 'buddy'];
       if (pullJson.data && typeof pullJson.data === 'object') {
         syncTables.forEach((t) => {
           const rows = Array.isArray(pullJson.data[t]) ? pullJson.data[t] : [];
@@ -2319,6 +2490,7 @@
             if (!r || !r.id) return;
             const owner = t === 'home' ? r.id : r.home_id;
             if (homeId && owner !== homeId) return;
+            if (t === 'kid') decodeSyncAvatar(r);
             map.set(r.id, r);
           });
           remoteByTable[t] = map;
@@ -2407,6 +2579,11 @@
 
       let syncServerTime = pullJson.serverTime || '';
       if (pushItems.length > 0) {
+        for (const item of pushItems) {
+          if (item.table !== 'kid') continue;
+          item.row.avatar_state = encodeSyncAvatar(item.row);
+          if (String(item.row.avatar_state || '').length > 49500) throw Error('기록이 동기화 용량을 초과했어요. 이 기기의 기록은 보관 중이에요.');
+        }
         const pushRes = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -2420,6 +2597,30 @@
         const pushJson = await pushRes.json();
         if (!pushJson.ok) throw new Error(pushJson.error || 'push failed');
         if (pushJson.serverTime) syncServerTime = pushJson.serverTime;
+        // A successful legacy POST can ignore a stale kid row. Verify decisions before dequeuing.
+        const decisions = pushItems.filter(item => item.table === 'kid' && parseAvatarState(item.row.avatar_state)?.missionSyncV1);
+        if (decisions.length) {
+          const check = await fetch(pullUrl, {method:'GET',cache:'no-store'});
+          const result = check.ok && await check.json();
+          if (!result || !result.ok || !Array.isArray(result.data?.kid)) throw Error('저장 확인 대기 중');
+          for (const {row} of decisions) {
+            const saved = result.data.kid.find(k => k.home_id === homeId && k.id === row.id);
+            if (!saved) throw Error('자녀 정보 저장 확인 대기 중');
+            decodeSyncAvatar(saved);
+            decodeSyncAvatar(row);
+            const expected = parseAvatarState(row.avatar_state)?.season90 || {};
+            const actual = parseAvatarState(saved.avatar_state)?.season90 || {};
+            for (const [field,key] of [['parentUndos','undoneAt'],['missionRequiredMap','updatedAt'],['reopenedCards','reopenedAt']]) {
+              for (const [id,entry] of Object.entries(expected[field] || {})) {
+                const persisted = actual[field]?.[id];
+                const missedReview = field === 'parentUndos' && entry.reviewAt &&
+                  persisted?.undoneAt === entry.undoneAt && (Date.parse(persisted.reviewAt) || 0) < Date.parse(entry.reviewAt);
+                if (missedReview || persisted == null || (Date.parse(persisted[key]) || 0) < (Date.parse(entry[key]) || 0))
+                  throw Error('다른 기기의 변경과 겹쳐 다시 동기화할게요.');
+              }
+            }
+          }
+        }
         const sentIds = new Set(homeQueue.map((b) => b.queue_id));
         queue = queue.filter((q) => !sentIds.has(q.queue_id));
       }
@@ -2427,7 +2628,11 @@
       hp.lastSyncAt = syncServerTime || new Date().toISOString();
       hp.lastSyncError = '';
       hp.syncFailSince = '';
-      saveLocalOnly();
+      if (!saveLocalOnly()) {
+        const outstanding = new Set(queue.map(entry => entry.queue_id));
+        queue = homeQueue.filter(entry => !outstanding.has(entry.queue_id)).concat(queue);
+        throw Error('이 기기의 저장을 완료하지 못했어요. 다시 동기화해 주세요.');
+      }
       syncingMap[homeId] = false;
       return { ok: true, status: getSyncStatus(homeId) };
     } catch (err) {
@@ -2808,12 +3013,40 @@
       .reduce((sum, c) => sum + (Number(c.delta) || 0), 0);
   }
 
-  function appendOffsetCoinRow(homeId, kidId, refId, delta, note) {
+  function parseCardEarnRound(coinId) {
+    const m = /_r(\d+)$/.exec(String(coinId || ''));
+    return m ? Number(m[1]) : 1;
+  }
+
+  function getCardEarnRows(kidId, cardId) {
+    return (Array.isArray(state.coin) ? state.coin : [])
+      .filter((c) => c && c.kid_id === kidId && c.ref_id === cardId && Number(c.delta) > 0)
+      .sort((a, b) => {
+        const rA = parseCardEarnRound(a.id);
+        const rB = parseCardEarnRound(b.id);
+        if (rA !== rB) return rA - rB;
+        const tA = Date.parse(a.created_at || '') || 0;
+        const tB = Date.parse(b.created_at || '') || 0;
+        if (tA !== tB) return tA - tB;
+        return String(a.id || '').localeCompare(String(b.id || ''));
+      });
+  }
+
+  function buildCardUndoCoinId(homeId, kidId, cardDate, targetEarnId) {
+    return buildSeason90EventId('undo', homeId, kidId, cardDate, targetEarnId);
+  }
+
+  function appendOffsetCoinRow(homeId, kidId, refId, delta, note, explicitId) {
     const safeDelta = clampNegativeDelta(kidId, delta);
     if (!safeDelta) return null;
+    const rowId = explicitId ? String(explicitId).trim() : uid('coin');
+    if (explicitId) {
+      const existing = state.coin.find((c) => c && c.id === rowId);
+      if (existing) return existing;
+    }
     const hp = getHomePref(homeId);
     const row = {
-      id: uid('coin'),
+      id: rowId,
       home_id: homeId,
       kid_id: kidId,
       created_at: new Date().toISOString(),
@@ -2828,16 +3061,33 @@
   }
 
   function submitCardForReview(cardId, elapsedSec) {
-    const card = state.day_card.find((c) => c.id === cardId);
+    if (isStorageWriteLocked()) return null;
+    const card = state.day_card.find(c => c.id === cardId);
     if (!card || card.status === 'done') return null;
-    const nowIso = new Date().toISOString();
-    card.status = 'pending_review';
-    card.flipped = true;
-    card.ended_at = nowIso;
-    card.paused_at = '';
-    card.elapsed_sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
-    card.updated_at = nowIso;
-    save([{ table: 'day_card', row: card }], card.home_id);
+    if (card.status === 'pending_review') return card;
+    const kid = getKid(card.kid_id);
+    if (!kid) return null;
+    const before = {...card}, previous = kid.avatar_state, prevUpdated = kid.updated_at;
+    const av = parseAvatarState(previous) || {};
+    const undo = av.season90?.parentUndos?.[cardId];
+    const at = new Date(Math.max(Date.now(), (Date.parse(undo?.undoneAt) || 0) + 1)).toISOString();
+    Object.assign(card,{status:'pending_review', flipped:true, ended_at:at, paused_at:'',
+      elapsed_sec:Math.max(0, Math.round(Number(elapsedSec) || 0)), updated_at:at});
+    const changed = [{table:'day_card',row:card}];
+    if (undo) {
+      // The legacy sheet still ranks a previous done row above a new submission.
+      undo.reviewAt = at;
+      undo.reviewElapsed = card.elapsed_sec;
+      kid.avatar_state = JSON.stringify(av);
+      kid.updated_at = at;
+      changed.push({table:'kid',row:kid});
+    }
+    if (!save(changed,card.home_id)) {
+      Object.assign(card,before);
+      kid.avatar_state = previous;
+      kid.updated_at = prevUpdated;
+      return null;
+    }
     return card;
   }
 
@@ -2850,8 +3100,7 @@
     if (requested <= 0) return { ok: false, expected: 0, requested: 0, cappedByLimit: false };
     const cardDate = String(card.date || formatDateLocal(new Date()));
     const netForCard = getNetCoinsForRef(card.kid_id, card.id);
-    const evId = buildSeason90EventId('earn', card.home_id, card.kid_id, cardDate, card.id);
-    if (netForCard > 0 || state.coin.some((c) => c.id === evId)) {
+    if (netForCard > 0) {
       return { ok: true, expected: 0, requested, cappedByLimit: false, alreadyGranted: true };
     }
     const s90Prev = getKidSeason90State(card.kid_id);
@@ -2869,20 +3118,9 @@
   }
 
   function rejectCardReview(cardId) {
-    if (isStorageWriteLocked()) return null;
-    const card = state.day_card.find((c) => c.id === cardId);
-    if (!card) return null;
-    if (isChildPairedDevice(card.home_id)) return null;
-    const nowIso = new Date().toISOString();
-    card.status = 'planned';
-    card.flipped = false;
-    card.started_at = '';
-    card.ended_at = '';
-    card.paused_at = '';
-    card.elapsed_sec = 0;
-    card.updated_at = nowIso;
-    save([{ table: 'day_card', row: card }], card.home_id);
-    return card;
+    const card = state.day_card.find(c => c.id === cardId);
+    if (!card || card.status !== 'pending_review' || isChildPairedDevice(card.home_id)) return null;
+    return setCardStatusByParent(cardId, 'ready', false);
   }
 
   function updateReward(rewardId, homeId, patch) {
@@ -2973,14 +3211,21 @@
     const snapAvatar = kid.avatar_state;
     const snapQueueLen = queue.length;
 
-    const nowIso = new Date().toISOString();
+    const activeUndo = s90 && s90.parentUndos && s90.parentUndos[card.id] ? s90.parentUndos[card.id] : null;
+    const activeUndoMs = activeUndo && activeUndo.undoneAt ? (Date.parse(activeUndo.undoneAt) || 0) : 0;
+    const nowMs = Math.max(Date.now(), activeUndoMs + 1, (Date.parse(activeUndo?.reviewAt) || 0) + 1);
+    const nowIso = new Date(nowMs).toISOString();
     card.status = 'done'; card.flipped = true; card.ended_at = nowIso; card.paused_at = ''; card.updated_at = nowIso;
     if (elapsedSec !== undefined && elapsedSec !== null) {
       card.elapsed_sec = Math.max(0, Math.round(Number(elapsedSec) || 0));
     }
     const hp = getHomePref(card.home_id);
     const netForCard = getNetCoinsForRef(card.kid_id, card.id);
-    const evId = buildSeason90EventId('earn', card.home_id, card.kid_id, cardDate, card.id);
+    const existingEarns = getCardEarnRows(card.kid_id, card.id);
+    const maxEarnRound = existingEarns.reduce((mx, r) => Math.max(mx, parseCardEarnRound(r.id)), 0);
+    const nextRound = existingEarns.length > 0 ? (maxEarnRound + 1) : 1;
+    const earnKey = nextRound <= 1 ? card.id : `${card.id}_r${nextRound}`;
+    const evId = buildSeason90EventId('earn', card.home_id, card.kid_id, cardDate, earnKey);
     const alreadyById = state.coin.some((c) => c.id === evId);
     let coinRow = null;
     let cappedByLimit = false;
@@ -3606,17 +3851,31 @@
 
 
   function setCardStatusByParent(cardId, newStatus, adjustCoin) {
+    if (isStorageWriteLocked()) return null;
     const card = state.day_card.find((c) => c.id === cardId);
     if (!card) return null;
+    if (isChildPairedDevice(card.home_id)) return null;
     const shouldAdjust = adjustCoin !== false;
-    const nowIso = new Date().toISOString();
 
     if (newStatus === 'done') {
       return completeCard(cardId);
     }
 
-    const wasDone = card.status === 'done';
-    const targetStatus = newStatus === 'ready' ? 'planned' : newStatus;
+    const kid = getKid(card.kid_id);
+    const snapCard = Object.assign({}, card);
+    const snapCoinLen = state.coin.length;
+    const snapAvatar = kid ? kid.avatar_state : undefined;
+    const snapKidUpdated = kid ? kid.updated_at : undefined;
+    const snapQueueLen = queue.length;
+
+    const prevStatus = card.status;
+    const wasDone = prevStatus === 'done';
+    const wasPending = prevStatus === 'pending_review';
+    const prevDoneMs = Math.max(Date.parse(card.ended_at || '') || 0, Date.parse(card.updated_at || '') || 0);
+    const prevDoneAt = card.ended_at || card.updated_at || '';
+    const nowIso = new Date(Math.max(Date.now(), prevDoneMs ? prevDoneMs + 1 : 0)).toISOString();
+
+    const targetStatus = newStatus === 'ready' ? 'planned' : (newStatus === 'in_progress' ? 'running' : newStatus);
     if (targetStatus === 'planned') {
       card.status = 'planned';
       card.flipped = false;
@@ -3625,7 +3884,7 @@
       card.paused_at = '';
       card.elapsed_sec = 0;
       card.updated_at = nowIso;
-    } else if (targetStatus === 'running' || targetStatus === 'in_progress') {
+    } else if (targetStatus === 'running') {
       card.status = 'running';
       card.flipped = true;
       card.ended_at = '';
@@ -3637,14 +3896,56 @@
     }
 
     const changed = [{ table: 'day_card', row: card }];
+    const cardDate = card.date || formatDateLocal(new Date());
+    const earnRows = getCardEarnRows(card.kid_id, card.id);
+    const latestEarn = earnRows.length ? earnRows[earnRows.length - 1] : null;
+    const targetEarnId = latestEarn ? String(latestEarn.id || '') : '';
+    const earnRound = targetEarnId ? parseCardEarnRound(targetEarnId) : 0;
+    let off = null;
     if (wasDone && shouldAdjust) {
       const net = getNetCoinsForRef(card.kid_id, card.id);
       if (net > 0) {
-        const off = appendOffsetCoinRow(card.home_id, card.kid_id, card.id, -net, `미션 되돌리기: ${card.title}`);
-        if (off) changed.push({ table: 'coin', row: off });
+        const deterministicUndoId = targetEarnId
+          ? buildCardUndoCoinId(card.home_id, card.kid_id, cardDate, targetEarnId)
+          : '';
+        const existedBefore = Boolean(deterministicUndoId && state.coin.some((c) => c && c.id === deterministicUndoId));
+        off = appendOffsetCoinRow(card.home_id, card.kid_id, card.id, -net, `미션 되돌리기: ${card.title}`, deterministicUndoId || undefined);
+        if (off && !existedBefore) changed.push({ table: 'coin', row: off });
       }
     }
-    save(changed, card.home_id);
+
+    if ((wasDone || wasPending) && kid) {
+      const av = parseAvatarState(kid.avatar_state) || {};
+      const s90 = normalizeSeason90SubState(av.season90);
+      if (!s90.parentUndos || typeof s90.parentUndos !== 'object') s90.parentUndos = {};
+      s90.parentUndos[card.id] = {
+        cardId: card.id,
+        date: cardDate,
+        targetStatus,
+        undoneAt: nowIso,
+        targetDoneAt: prevDoneAt,
+        targetEarnId,
+        earnRound,
+        offsetCoinId: off ? off.id : '',
+        adjustCoin: shouldAdjust
+      };
+      av.season90 = s90;
+      kid.avatar_state = JSON.stringify(av);
+      kid.updated_at = nowIso;
+      changed.push({ table: 'kid', row: kid });
+    }
+
+    const saved = save(changed, card.home_id);
+    if (!saved) {
+      Object.assign(card, snapCard);
+      state.coin.length = snapCoinLen;
+      if (kid) {
+        kid.avatar_state = snapAvatar;
+        kid.updated_at = snapKidUpdated;
+      }
+      queue.length = snapQueueLen;
+      return null;
+    }
     return card;
   }
 
@@ -3855,7 +4156,7 @@
     mergedObj.avatar_rev = Math.max(curRev, incRev) + 1;
     mergedObj.updatedAt = Math.max(curTs, incTs, Date.now());
     const finalJson = JSON.stringify(mergedObj);
-    if (finalJson.length > 48000) return false;
+    if (finalJson.length > 48000 && encodeSyncAvatar({...kid, avatar_state:finalJson}).length > 48000) return false;
 
     const snapAvatar = kid.avatar_state;
     const snapUpdated = kid.updated_at;
@@ -4086,6 +4387,7 @@
       manualMissionEdits: {},
       missionRequiredMap: {},
       reopenedCards: {},
+      parentUndos: {},
       stampsByDate: {},
       activePreset: null
     };
@@ -4235,6 +4537,27 @@
           date: d,
           reopenedAt: rAt,
           skippedAt: String(rc.skippedAt || '')
+        };
+      });
+    }
+    if (raw.parentUndos && typeof raw.parentUndos === 'object' && !Array.isArray(raw.parentUndos)) {
+      Object.keys(raw.parentUndos).forEach((cid) => {
+        const pu = raw.parentUndos[cid];
+        if (!cid || !pu || typeof pu !== 'object') return;
+        const d = String(pu.date || '').trim();
+        const uAt = String(pu.undoneAt || '').trim();
+        if (!isValidLocalDateStr(d) || !uAt) return;
+        base.parentUndos[cid] = {
+          cardId: String(pu.cardId || cid),
+          date: d,
+          targetStatus: pu.targetStatus === 'running' ? 'running' : 'planned',
+          undoneAt: uAt,
+          targetDoneAt: String(pu.targetDoneAt || ''),
+          targetEarnId: String(pu.targetEarnId || ''),
+          earnRound: Number(pu.earnRound) || (pu.targetEarnId ? parseCardEarnRound(pu.targetEarnId) : 0),
+          offsetCoinId: String(pu.offsetCoinId || ''),
+          ...(pu.reviewAt ? {reviewAt:String(pu.reviewAt),reviewElapsed:Number(pu.reviewElapsed)||0} : {}),
+          adjustCoin: pu.adjustCoin !== false
         };
       });
     }
@@ -4578,6 +4901,34 @@
         }
       });
 
+      const mergedParentUndos = {};
+      const allUndoCids = new Set([
+        ...Object.keys(sLoc.parentUndos || {}),
+        ...Object.keys(sRem.parentUndos || {})
+      ]);
+      Array.from(allUndoCids).sort().forEach((cid) => {
+        const uLoc = sLoc.parentUndos && sLoc.parentUndos[cid];
+        const uRem = sRem.parentUndos && sRem.parentUndos[cid];
+        if (uLoc && !uRem) mergedParentUndos[cid] = Object.assign({}, uLoc);
+        else if (!uLoc && uRem) mergedParentUndos[cid] = Object.assign({}, uRem);
+        else if (uLoc && uRem) {
+          const rLoc = Number(uLoc.earnRound) || (uLoc.targetEarnId ? parseCardEarnRound(uLoc.targetEarnId) : 0);
+          const rRem = Number(uRem.earnRound) || (uRem.targetEarnId ? parseCardEarnRound(uRem.targetEarnId) : 0);
+          const tLoc = Date.parse(uLoc.undoneAt || '') || 0;
+          const tRem = Date.parse(uRem.undoneAt || '') || 0;
+          if (rRem !== rLoc) mergedParentUndos[cid] = Object.assign({}, rRem > rLoc ? uRem : uLoc);
+          else if (tRem !== tLoc) mergedParentUndos[cid] = Object.assign({}, tRem > tLoc ? uRem : uLoc);
+          else if ((uRem.reviewAt || '') !== (uLoc.reviewAt || '')) {
+            mergedParentUndos[cid] = Object.assign({}, (uRem.reviewAt || '') > (uLoc.reviewAt || '') ? uRem : uLoc);
+          }
+          else if ((uRem.offsetCoinId || '') !== (uLoc.offsetCoinId || '')) {
+            mergedParentUndos[cid] = Object.assign({}, (uRem.offsetCoinId || '') > (uLoc.offsetCoinId || '') ? uRem : uLoc);
+          } else {
+            mergedParentUndos[cid] = Object.assign({}, newerIsIncoming ? uRem : uLoc);
+          }
+        }
+      });
+
       merged.season90 = {
         optedIn: Boolean(sLoc.optedIn || sRem.optedIn),
         startDate: startDates[0] || '',
@@ -4599,6 +4950,7 @@
         manualMissionEdits: mergedManualMissionEdits,
         missionRequiredMap: mergedMissionRequiredMap,
         reopenedCards: mergedReopenedCards,
+        parentUndos: mergedParentUndos,
         stampsByDate: stamps,
         activePreset: mergedActivePreset
       };

@@ -1663,7 +1663,7 @@ details.sibling-fold[open] summary::after {
 .avatar-embed-frame {
   width: 100%;
   height: calc(100dvh - 156px);
-  min-height: 620px;
+  min-height: 0;
   border: 0;
   border-radius: 22px;
   background: #0b0f1a;
@@ -1870,3 +1870,45 @@ details.sibling-fold[open] summary::after {
     padding: 18px 14px calc(28px + env(safe-area-inset-bottom));
   }
 }
+
+.joint19{padding:14px;border:1px solid #b7cce6;border-radius:18px;background:#f2f7ff;color:#19314b;margin:10px 0;overflow-wrap:anywhere;line-height:1.5}
+.joint19 h2{font-size:1.25rem;margin:8px 0}.joint19 .choices{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}
+.joint19 .choices button{padding:8px;min-width:44px;min-height:46px;border-radius:14px;border:1px solid #98acc9;background:white;color:#19314b;font:inherit;overflow-wrap:anywhere}
+.joint19 .choices button[aria-pressed=true]{background:#2447a2;color:white}.joint19 .choices button[aria-pressed=true]::before{content:'✓ '}
+.joint19 .btn{width:100%;min-height:46px;margin-top:8px}.joint19 [role=status]{color:#942e13;font-weight:700}.joint19 summary{cursor:pointer;min-height:44px;padding:10px}
+.s90-market-tryon {width:min(100%,280px);margin:0 auto 12px;text-align:center}
+.s90-market-tryon-stage {position:relative;width:min(100%,184px);margin:auto;border-radius:20px;background:radial-gradient(#eef2ff,#daeafe);display:grid;place-items:center;padding:8px}
+.s90-market-tryon-avatar {position:absolute;bottom:4px;right:6px;font-size:26px;z-index:1;background:#fff;border-radius:50%;padding:3px}
+.s90-market-tryon-item {display:block;width:min(100%,144px);height:144px;object-fit:contain;transition:transform .2s ease}
+.s90-market-tryon-meta {display:grid;gap:6px;margin-top:8px;font-size:.9rem}
+#s90-market-tryon-toggle {min-height:44px}
+
+/* Reserve a separate row so the tab bar cannot intercept card taps. */
+body:has(.kid-nav.show) {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  height: var(--view-bottom, 100dvh);
+  overflow: hidden;
+}
+body:has(.kid-nav.show) .app-shell {
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  padding-bottom: 0;
+  scroll-padding-bottom: 12px;
+}
+.kid-nav.show { position: static; min-width: 0; }
+.kid-nav-inner { grid-template-columns: repeat(4,minmax(0,1fr)); gap: 4px; }
+.kid-nav .nav-tab { padding-inline: 2px; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+
+.kid-nav.show {
+  width: var(--view-width, 100%);
+  margin-left: var(--view-left, 0px);
+  padding-inline: 4px;
+}
+#screen-k5 .s90-tab, #btn-jump-s90-shop, #btn-jump-classic-shop {
+  min-width: 44px;
+  min-height: 44px;
+}
+.app-shell:has(#screen-k6.active) { container-type: size; }
+#screen-k6 .avatar-embed-frame { height: min(calc(100dvh - 156px), 100cqh); }

@@ -196,7 +196,7 @@
       rejectBtn.addEventListener('click', () => {
         if (!checkSpotPin()) return;
         closeModal();
-        S.rejectCardReview(card.id);
+        if (!S.rejectCardReview(card.id)) return showToast('저장하지 못했어요. 카드 상태를 다시 확인해 주세요.');
         if (S.getStorageHealth().lastSaveOk) showToast('미션을 다시 도전할 수 있게 돌려놓았어요');
         renderK1();
       });
@@ -483,6 +483,14 @@
     }
     _modalFocusTrapHandler = (ev) => {
       if (!backdrop.classList.contains('show')) return;
+      if (ev.key === 'Escape' && !ev.isComposing) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const cancel = card.querySelector('button[id$="-cancel"]:not(:disabled),button[id$="-close"]:not(:disabled)');
+        if (cancel && cancel.getClientRects().length) cancel.click();
+        else closeModal();
+        return;
+      }
       if (ev.key !== 'Tab') return;
       const focusables = _getModalFocusableElements(card);
       if (focusables.length === 0) {
@@ -602,6 +610,12 @@
   }
 
   function showScreen(id) {
+    const previous = document.querySelector('.screen.active');
+    if (!previous || previous.id !== 'screen-' + id) {
+      const shell = document.querySelector('.app-shell');
+      if (shell) shell.scrollTop = 0;
+      if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+    }
     document.querySelectorAll('.screen').forEach((el) => {
       el.classList.toggle('active', el.id === `screen-${id}`);
     });
@@ -868,6 +882,176 @@
   }
 
   // ---- 새 가정 만들기 모달 ----
+  // v2.7.21: 아이와 함께 첫 카드 정하기 (초기 가정 생성 & 형제 추가 공용)
+  function setupFirstCards(prefix) {
+    const by = (id) => document.getElementById(id);
+    const submit = by(prefix + '-submit');
+    const stage = by(prefix + '-stage');
+    const form = by('modal-card');
+    const box = document.createElement('section');
+    const anchor = prefix === 'ch' ? by('ch-pin').closest('.field') : submit.parentElement;
+    anchor.before(box);
+    const label = submit.textContent;
+    let plan = null;
+    let busy = false;
+    const button = (id, title, primary = false) =>
+      '<button type="button" class="btn ' + (primary ? 'btn-primary' : 'btn-outline') + '" id="joint-' + id + '">' + title + '</button>';
+
+    function summary() {
+      box.className = 'joint19';
+      box.innerHTML = plan
+        ? '<strong>함께 정한 첫 카드</strong><p>' + esc(plan.cards.join(' · ')) + '</p><p>' + esc(plan.caption) + '</p>' + button('open', '다시 이야기하기')
+        : '<strong>첫 카드는 아이가 먼저 골라요</strong><p>한 기기를 번갈아 보며 정해요. 보호자 최종 확인 전까지 저장되지 않아요.</p>' + button('open', '아이와 함께 정하기', true);
+      if (prefix === 'ch') {
+        for (const id of ['ch-pin', 'ch-recovery']) {
+          const input = by(id);
+          if (input) {
+            input.closest('.field').hidden = !plan;
+            input.disabled = !plan;
+          }
+        }
+      }
+      submit.disabled = !plan || busy;
+      submit.textContent = plan ? '보호자 확인 · ' + label : '먼저 카드를 정해 주세요';
+      const openBtn = by('joint-open');
+      if (openBtn) openBtn.onclick = begin;
+    }
+
+    stage.addEventListener('change', () => { plan = null; summary(); });
+
+    function begin() {
+      const options = (S.STAGE_PRESETS[stage.value] || S.STAGE_PRESETS.elem_low).missions.map((x) => x.title);
+      const cards = plan ? [...plan.cards] : [];
+      let mins = plan?.mins || 10;
+      const days = plan ? [...plan.days] : [];
+      const names = ['월', '화', '수', '목', '금', '토', '일'];
+      const keys = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+      if (prefix === 'ch') {
+        if (by('ch-pin')) by('ch-pin').value = '';
+        if (by('ch-recovery')) by('ch-recovery').value = '';
+      }
+      const original = document.createDocumentFragment();
+      while (form.firstChild) original.appendChild(form.firstChild);
+      const panel = document.createElement('section');
+      panel.className = 'joint19';
+      form.appendChild(panel);
+
+      function back() {
+        form.replaceChildren(original);
+        summary();
+        const openBtn = by('joint-open');
+        if (openBtn) openBtn.focus();
+      }
+
+      function paint(step) {
+        const heading = ['내가 해 보고 싶은 건?', '얼마나, 어느 날에 할까?', '우리 약속, 이대로 좋을까?'][step];
+        const caption = names.filter((x, i) => days.includes(keys[i])).join('·') + '요일 · 한 장 ' + mins + '분 · 하루 ' + (cards.length * mins) + '분';
+        panel.innerHTML = '<small>' + ['아이 차례', '함께 정해요', '아이 차례'][step] + ' · ' + (step + 1) + '/3</small><h2 tabindex="-1">' + heading + '</h2>' +
+          (step === 0
+            ? '<p>하나만 골라도 좋아요. 마음에 안 들면 직접 적어 봐요.</p><div class="choices">' + Array.from(new Set(options.concat(cards))).map((x) => '<button type="button" aria-pressed="' + cards.includes(x) + '" data-idea="' + esc(x) + '">' + esc(x) + '</button>').join('') + '</div><label for="joint-title">내가 제안하기</label><input class="input" id="joint-title" maxlength="44" placeholder="예) 내가 고른 책 한 쪽 읽기">' + button('add', '내 제안 넣기') + '<p>선택한 카드 ' + cards.length + ' / 3장</p>' + button('next', '함께 분량 정하기', true)
+            : step === 1
+              ? '<p>부모님도 들어 보세요. “어느 정도면 기분 좋게 끝낼 수 있을까?”</p><strong>' + esc(cards.join(' · ')) + '</strong><p>한 장에 몇 분이면 좋을까요?</p><div class="choices">' + [5, 10, 15, 20, 25].map((t) => '<button type="button" data-min="' + t + '" aria-pressed="' + (mins === t) + '">' + t + '분</button>').join('') + '</div><p>하고 싶은 요일만 골라요. 나머지는 쉬어요.</p><div class="choices">' + names.map((n, i) => '<button type="button" data-day="' + keys[i] + '" aria-pressed="' + days.includes(keys[i]) + '">' + n + '</button>').join('') + '</div><p>하루 ' + (mins * cards.length) + '분 · 한 장에 1코인</p>' + button('next', '함께 읽어 보기', true) + button('prev', '카드 다시 고르기')
+              : '<p>' + esc(cards.join(' · ')) + '</p><strong>' + esc(caption) + '</strong><p>한 장을 끝낼 때마다 1코인. 쉬는 날에는 안 해도 돼요.</p>' + button('next', '좋아요 · 보호자에게 넘기기', true) + button('prev', '다시 이야기하기')) +
+          '<div role="status"></div>' + button('cancel', '지금은 그만하기');
+        const say = (t) => { const st = panel.querySelector('[role=status]'); if (st) st.textContent = t; };
+        const h2 = panel.querySelector('h2');
+        if (h2) h2.focus();
+        form.scrollTop = 0;
+        const toggle = (list, v) => list.includes(v) ? list.splice(list.indexOf(v), 1) : list.push(v);
+        function choose(x) {
+          if (!x) return say('하고 싶은 일을 적어 주세요.');
+          if (cards.length === 3 && !cards.includes(x)) return say('세 장까지 골라요. 하나를 빼고 다시 골라 봐요.');
+          toggle(cards, x);
+          paint(0);
+        }
+        panel.querySelectorAll('[data-idea]').forEach((b) => { b.onclick = () => choose(b.dataset.idea); });
+        if (step === 0) {
+          by('joint-add').onclick = () => {
+            const v = by('joint-title').value.trim();
+            if (cards.includes(v)) return say('이미 고른 카드예요.');
+            choose(v);
+          };
+        }
+        panel.querySelectorAll('[data-day]').forEach((b) => {
+          b.onclick = () => {
+            toggle(days, b.dataset.day);
+            paint(1);
+            const focusBtn = panel.querySelector('[data-day="' + b.dataset.day + '"]');
+            if (focusBtn) focusBtn.focus();
+          };
+        });
+        panel.querySelectorAll('[data-min]').forEach((b) => {
+          b.onclick = () => {
+            mins = +b.dataset.min;
+            paint(1);
+            const focusBtn = panel.querySelector('[data-min="' + mins + '"]');
+            if (focusBtn) focusBtn.focus();
+          };
+        });
+        by('joint-cancel').onclick = back;
+        if (step) by('joint-prev').onclick = () => paint(step - 1);
+        by('joint-next').onclick = () => {
+          if (!step && by('joint-title').value.trim()) return say('적은 내용을 넣으려면 내 제안 넣기를 눌러 주세요.');
+          if (!cards.length) return say('먼저 카드 한 장을 골라 주세요.');
+          if (step === 1 && !days.length) return say('함께할 요일을 하나 이상 골라 주세요.');
+          if (step < 2) return paint(step + 1);
+          plan = { cards: [...cards], mins, days: [...days], caption };
+          back();
+        };
+      }
+      paint(0);
+    }
+
+    summary();
+    return {
+      take() {
+        if (!plan || busy) return null;
+        busy = true;
+        submit.disabled = true;
+        return plan;
+      },
+      release() {
+        busy = false;
+        submit.disabled = !plan;
+      }
+    };
+  }
+
+  // v2.7.21: 아바타 탭(#/k6) 내 보유 90일 아이템 착용/해제 드로어 (미보유·가격·구매 유도 배제)
+  function ownedSeasonDrawer(el, kid) {
+    el.querySelector('#owned-season')?.remove();
+    const s = S.getKidSeason90State(kid.id);
+    const cat = S.getSeason90Catalog();
+    if (!cat || !s) return;
+    const items = (cat.items || []).filter((x) => (s.ownedSkus || []).includes(x.sku));
+    if (!items.length) return;
+    const box = document.createElement('details');
+    box.id = 'owned-season';
+    box.className = 'joint19';
+    box.innerHTML = '<summary>내 90일 아이템 · ' + items.length + '개</summary><div class="choices"></div>';
+    for (const it of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dataset.mySku = it.sku;
+      const worn = Object.values(s.equipped || {}).includes(it.sku);
+      btn.textContent = it.name + (worn ? ' · 해제' : ' · 착용');
+      btn.setAttribute('aria-pressed', String(worn));
+      btn.onclick = () => {
+        if (activeKidId !== kid.id) return;
+        const res = worn
+          ? S.unequipSeason90Slot(kid.id, it.slot || 'prop')
+          : S.equipSeason90Item(kid.id, it.sku);
+        if (!res || !res.ok) return showToast('변경을 저장하지 못했어요');
+        ownedSeasonDrawer(el, kid);
+        const refreshed = el.querySelector('#owned-season');
+        if (refreshed) refreshed.open = true;
+        postKidToAvatarFrame();
+      };
+      box.querySelector('.choices').appendChild(btn);
+    }
+    el.prepend(box);
+  }
+
   function openCreateHomeModal() {
     const stageOptions = Object.keys(S.STAGE_PRESETS).map((k) =>
       `<option value="${k}">${esc(S.STAGE_PRESETS[k].label)}</option>`
@@ -912,6 +1096,7 @@
       </div>
     `);
 
+    const planCtrl = setupFirstCards('ch');
     document.getElementById('ch-cancel').addEventListener('click', closeModal);
     document.getElementById('ch-submit').addEventListener('click', () => {
       const childName = document.getElementById('ch-kid-name').value.trim();
@@ -925,7 +1110,14 @@
       if (!childName) return showToast('자녀 이름을 입력해 주세요');
       if (!/^\d{4}$/.test(pin)) return showToast('부모 PIN(숫자 4자리)을 필수로 입력해 주세요');
 
-      const created = S.createHome({ homeName, childName, stage, avatar, color, parentPin: pin, recoveryCode });
+      const joint = planCtrl.take();
+      if (!joint) return;
+      const created = S.createHome({ homeName, childName, stage, avatar, color, parentPin: pin, recoveryCode, joint });
+      if (!created || !created.home || !created.kid) {
+        planCtrl.release();
+        showToast('저장에 실패해 가정을 만들지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.');
+        return;
+      }
       closeModal();
       if (S.getStorageHealth().lastSaveOk) showToast(`${created.home.name}가 만들어졌어요!`);
       renderK0();
@@ -1918,6 +2110,14 @@
       frame = document.getElementById('avatar-studio-frame');
       frame.addEventListener('load', () => postKidToAvatarFrame());
     }
+    ownedSeasonDrawer(el, kid);
+    if (!S.getSeason90Catalog()) {
+      S.loadSeason90Catalog().then(cat => {
+        if (!cat || currentRoute !== 'k6' || !el.isConnected || el.querySelector('#owned-season')) return;
+        const current = resolveValidatedKidContext();
+        if (current && current.id === kid.id) ownedSeasonDrawer(el, current);
+      });
+    }
     postKidToAvatarFrame();
   }
 
@@ -2131,8 +2331,8 @@
         </div>
         <div class="muted" style="font-size:0.78rem;line-height:1.45;">${esc(desc)}</div>
         <div id="k5-shop-jump-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-          <button type="button" class="btn btn-outline btn-sm" id="btn-jump-s90-shop" style="min-height:36px;padding:6px 10px;font-size:0.78rem;">🛍️ 90일 상점</button>
-          <button type="button" class="btn btn-soft btn-sm" id="btn-jump-classic-shop" style="min-height:36px;padding:6px 10px;font-size:0.78rem;">🎨 클래식 스튜디오 바로가기</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-jump-s90-shop" style="min-height:44px;padding:6px 10px;font-size:0.78rem;">🛍️ 90일 상점</button>
+          <button type="button" class="btn btn-soft btn-sm" id="btn-jump-classic-shop" style="min-height:44px;padding:6px 10px;font-size:0.78rem;">🎨 클래식 스튜디오 바로가기</button>
         </div>
       </div>
     `;
@@ -2430,13 +2630,20 @@
         const item = cat.items.find((x) => x.sku === sku);
         if (!item) return;
         const canBuy = !isSynced && spendable >= item.price;
-        sendAvatarSeason90Preview(item.slot || 'prop', item.sku, item.name, false);
         openModal(`
           <div style="text-align:center;">
-            <img src="./${esc(item.asset)}" alt="${esc(item.name)}" style="width:168px;height:168px;margin:0 auto 10px;display:block;border-radius:18px;background:#F8FAFC;padding:8px;border:1px solid #E2E8F0;" />
+            <div class="s90-market-tryon" id="s90-market-tryon-stage">
+              <div class="s90-market-tryon-stage">
+                <div class="s90-market-tryon-avatar" aria-label="${esc(kid.name)} 아바타">${esc(kid.avatar || '🌟')}</div>
+                <img src="./${esc(item.asset)}" alt="${esc(item.name)}" id="s90-market-tryon-img" class="s90-market-tryon-item" />
+              </div>
+              <div class="s90-market-tryon-meta">
+                <span id="s90-market-tryon-caption">✨ 마켓 안에서 '${esc(item.name)}' 미리 입어보기 중 (구매 전 체험)</span>
+                <button type="button" class="btn btn-outline btn-sm" id="s90-market-tryon-toggle" aria-pressed="true">벗어보기</button>
+              </div>
+            </div>
             <h2 style="margin:0 0 6px;">${esc(item.name)}</h2>
             <p class="muted" style="margin:0 0 8px;">가격 <strong>${item.price}C</strong> · 사용 가능 잔액 <strong>${spendable}C</strong> · 슬롯 <strong>${esc(item.slot || 'prop')}</strong></p>
-            <button type="button" class="btn btn-outline btn-sm" id="s90-tryon-studio" style="margin-bottom:10px;">✨ 아바타 기지에서 바로 미리 입어보기</button>
             ${isSynced ? `<div class="s90-notice" style="text-align:left;">동기화 연결 가정에서는 다기기 충돌 방지를 위해 유료 구매가 보류됩니다. 무료 보상·착용·목표 찜은 그대로 이용할 수 있어요.</div>` : ''}
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
               <button type="button" class="btn btn-outline" id="s90-buy-cancel">취소</button>
@@ -2444,17 +2651,23 @@
             </div>
           </div>
         `);
-        const tryOnBtn = document.getElementById('s90-tryon-studio');
-        if (tryOnBtn) {
-          tryOnBtn.addEventListener('click', () => {
-            closeModal();
-            navigate('k6');
-            setTimeout(() => sendAvatarSeason90Preview(item.slot || 'prop', item.sku, item.name, false), 220);
-            showToast(`✨ '${item.name}' 미리 입어보기 중! (구매 전 체험)`);
+        const tryOnToggle = document.getElementById('s90-market-tryon-toggle');
+        const tryOnImg = document.getElementById('s90-market-tryon-img');
+        const tryOnCap = document.getElementById('s90-market-tryon-caption');
+        if (tryOnToggle && tryOnImg && tryOnCap) {
+          let wearingPreview = true;
+          tryOnToggle.addEventListener('click', () => {
+            wearingPreview = !wearingPreview;
+            tryOnToggle.setAttribute('aria-pressed', String(wearingPreview));
+            tryOnToggle.textContent = wearingPreview ? '벗어보기' : '다시 입어보기';
+            tryOnImg.style.opacity = wearingPreview ? '1' : '0.18';
+            tryOnImg.style.transform = wearingPreview ? 'scale(1)' : 'scale(0.88)';
+            tryOnCap.textContent = wearingPreview
+              ? `✨ 마켓 안에서 '${item.name}' 미리 입어보기 중 (구매 전 체험)`
+              : `미리 입어보기를 잠시 벗었어요 (마켓 안에서 언제든 다시 입어볼 수 있어요)`;
           });
         }
         document.getElementById('s90-buy-cancel').addEventListener('click', () => {
-          sendAvatarSeason90Preview('', '', '', true);
           closeModal();
         });
         const s90ReqId = `req_s90_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -2462,7 +2675,6 @@
         document.getElementById('s90-buy-confirm').addEventListener('click', () => {
           if (s90Submitted) return;
           s90Submitted = true;
-          sendAvatarSeason90Preview('', '', '', true);
           const res = S.purchaseSeason90Item(kid.id, item.sku, { autoEquip: true, requestId: s90ReqId });
           closeModal();
           if (res.ok) postKidToAvatarFrame();
@@ -3078,7 +3290,7 @@
     });
     el.querySelectorAll('[data-rev-reject]').forEach((b) => {
       b.addEventListener('click', () => {
-        S.rejectCardReview(b.dataset.revReject);
+        if (!S.rejectCardReview(b.dataset.revReject)) return showToast('저장하지 못했어요. 카드 상태를 다시 확인해 주세요.');
         showToast('아이가 다시 도전할 수 있게 돌려놓았어요');
         renderP1();
       });
@@ -3222,16 +3434,16 @@
 
       progHost.querySelectorAll('[data-card-done]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          S.setCardStatusByParent(btn.getAttribute('data-card-done'), 'done', true);
-          showToast('미션을 완료로 변경했어요');
+          const res = S.setCardStatusByParent(btn.getAttribute('data-card-done'), 'done', true);
+          showToast(res ? '미션을 완료로 변경했어요' : '저장에 실패해 완료 처리하지 못했어요');
           renderP1();
         });
       });
 
       progHost.querySelectorAll('[data-card-reset]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          S.setCardStatusByParent(btn.getAttribute('data-card-reset'), 'ready', true);
-          showToast('미션을 대기 상태로 되돌렸어요');
+          const res = S.setCardStatusByParent(btn.getAttribute('data-card-reset'), 'ready', true);
+          showToast(res ? '미션을 대기 상태로 되돌렸어요' : '저장에 실패해 되돌리지 못했어요');
           renderP1();
         });
       });
@@ -3654,7 +3866,7 @@
     openModal(`
       <div style="text-align:left;">
         <h2 style="margin:0 0 6px;font-size:1.3rem;">👶 ${esc(home.name)} 자녀 추가</h2>
-        <p class="muted" style="margin:0 0 14px;">학년에 맞는 기본 미션과 보드가 자동으로 만들어져요.</p>
+        <p class="muted" style="margin:0 0 14px;">아이와 함께 첫 미션의 내용과 분량, 요일을 정해 주세요. 선택한 요일에 카드가 생겨요.</p>
         <div class="row-inline">
           <div class="field"><label>자녀 이름</label><input class="input" id="ak-name" placeholder="예: 준서" /></div>
           <div class="field"><label>학년 표기</label><input class="input" id="ak-grade" placeholder="예: 초2" /></div>
@@ -3677,16 +3889,25 @@
         </div>
       </div>
     `);
+    const planCtrl = setupFirstCards('ak');
     document.getElementById('ak-cancel').addEventListener('click', closeModal);
     document.getElementById('ak-submit').addEventListener('click', () => {
       const name = document.getElementById('ak-name').value.trim();
       if (!name) return showToast('자녀 이름을 입력해 주세요');
+      const joint = planCtrl.take();
+      if (!joint) return;
       const createdKid = S.addKidToHome(home.id, {
+        joint,
         name, grade: document.getElementById('ak-grade').value.trim(),
         stage: document.getElementById('ak-stage').value,
         avatar: document.getElementById('ak-avatar').value,
         color: document.getElementById('ak-color').value
       });
+      if (!createdKid) {
+        planCtrl.release();
+        showToast('저장에 실패해 자녀를 추가하지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.');
+        return;
+      }
       p2KidId = createdKid.id;
       closeModal();
       showToast(`${home.name}에 ${createdKid.name}을(를) 추가했어요`);
@@ -4042,7 +4263,7 @@
           <div class="spacer"></div>
           <div style="margin:16px 0 14px;padding:14px;border-radius:16px;background:#F8FAFC;border:1px solid #E2E8F0;">
             <div style="font-weight:800;font-size:0.95rem;margin-bottom:4px;">📣 앱 정보 · 업데이트 · 피드백</div>
-            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.7.18</strong> · 업데이트 내역 확인 및 의견 보내기</p>
+            <p class="muted" style="margin:0 0 10px;font-size:0.84rem;">현재 버전 <strong>v2.7.21</strong> · 업데이트 내역 확인 및 의견 보내기</p>
             <div style="display:flex;flex-wrap:wrap;gap:8px;">
               <a href="./intro.html#changelog" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">📋 업데이트 내역</a>
               <a href="./intro.html#feedback" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="text-decoration:none;flex:1;min-width:120px;text-align:center;">💬 피드백 보내기</a>
@@ -4457,6 +4678,23 @@
     document.querySelectorAll('.nav-tab').forEach((tab) => {
       tab.addEventListener('click', () => navigate(tab.dataset.nav));
     });
+    // Pinch zoom changes visual bounds without resizing the layout viewport.
+    const viewport = window.visualViewport;
+    if (viewport) {
+      const syncBounds = () => {
+        const style = document.documentElement.style;
+        if (viewport.scale <= 1.01) {
+          for (const prop of ['--view-left','--view-width','--view-bottom']) style.removeProperty(prop);
+          return;
+        }
+        style.setProperty('--view-left', Math.max(0, viewport.offsetLeft) + 'px');
+        style.setProperty('--view-width', Math.floor(viewport.width) + 'px');
+        style.setProperty('--view-bottom', Math.floor(viewport.offsetTop + viewport.height) + 'px');
+      };
+      viewport.addEventListener('resize', syncBounds);
+      viewport.addEventListener('scroll', syncBounds);
+      syncBounds();
+    }
     document.getElementById('modal-backdrop').addEventListener('click', (e) => {
       if (e.target.id === 'modal-backdrop') closeModal();
     });
@@ -4470,8 +4708,7 @@
       navigator.serviceWorker.addEventListener('controllerchange', () => {
         if (!hadController || swReloading) return;
         swReloading = true;
-        showToast('새 버전이 적용되어 화면을 새로고침해요');
-        setTimeout(() => location.reload(), 650);
+        showToast('다음에 앱을 열면 새 버전을 사용할 수 있어요.');
       });
       navigator.serviceWorker.register('./sw.js').then((reg) => {
         let lastSwCheck = Date.now();

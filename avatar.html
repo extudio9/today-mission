@@ -373,6 +373,13 @@
     backdrop-filter: blur(6px);
   }
   .a11y-zoom-btn:focus-visible { outline: 2px solid #fde047; outline-offset: 2px; }
+
+  button.tab-btn, button.a11y-zoom-btn { min-width:44px; min-height:44px; }
+
+  button {min-width:44px;min-height:44px}
+  button.pill-icon {width:44px;height:44px}
+  .topbar {flex-wrap:wrap}
+  @media (max-width:320px){.dex-bar {grid-template-columns:repeat(auto-fit,minmax(44px,1fr));gap:4px}}
 </style>
 </head>
 <body>
@@ -422,7 +429,7 @@
       <div id="classicPreviewBar" style="display:none;width:100%;margin:0 0 6px;padding:8px 10px;border-radius:12px;background:rgba(30,41,59,0.92);border:1px solid rgba(129,140,248,0.65);color:#f8fafc;font-size:12px;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"></div><button class="tab-btn active" data-tab="chars" type="button">✨ 캐릭터</button>
       <button class="tab-btn" data-tab="style" type="button">👑 옷·장식</button>
       <button class="tab-btn" data-tab="rooms" type="button">🛋️ 비밀기지</button>
-      <button class="tab-btn" data-tab="pets" type="button">🦊 펫·뽑기</button>
+      <button class="tab-btn" data-tab="pets" type="button">🦊 내 펫</button>
     </nav>
 
     <div class="tab-pane active" id="pane-chars">
@@ -478,13 +485,7 @@
       </div>
       <div class="grid-2" id="petGrid"></div>
 
-      <div class="gacha-box">
-        <div>
-          <strong>🎁 미스터리 꾸미기 뽑기</strong>
-          <p>미보유 모자·가구·오라·펫 중 1개 즉시 획득</p>
-        </div>
-        <button class="gacha-btn" id="btnGacha" type="button">🛍️ 마켓에서 뽑기 · 10 <svg class="coin-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#fbbf24" stroke="#b45309" stroke-width="2"/><circle cx="12" cy="12" r="7" fill="#fde047"/><text x="12" y="16" text-anchor="middle" font-size="11" font-weight="900" fill="#92400e">C</text></svg></button>
-      </div>
+
     </div>
   </section>
 </div>
@@ -925,7 +926,7 @@
 
     renderClassicPreviewBar();
     // Hats
-    $('hatGrid').innerHTML = HATS.map(h => {
+    $('hatGrid').innerHTML = HATS.filter(item => state.ownedHats.includes(item.id)).map(h => {
       const owned = state.ownedHats.includes(h.id);
       return `
         <button class="item-card ${state.hatId === h.id ? 'active' : ''}" data-hat="${h.id}" type="button">
@@ -938,7 +939,7 @@
     }).join('');
 
     // Filters
-    $('filterGrid').innerHTML = FILTERS.map(f => {
+    $('filterGrid').innerHTML = FILTERS.filter(item => state.ownedFilters.includes(item.id)).map(f => {
       const owned = state.ownedFilters.includes(f.id);
       return `
       <button class="item-card ${state.filterId === f.id ? 'active' : ''}" data-filter="${f.id}" type="button">
@@ -951,7 +952,7 @@
     }).join('');
 
     // Auras
-    $('auraGrid').innerHTML = AURAS.map(a => {
+    $('auraGrid').innerHTML = AURAS.filter(item => state.ownedAuras.includes(item.id)).map(a => {
       const owned = state.ownedAuras.includes(a.id);
       return `
         <button class="item-card ${state.auraId === a.id ? 'active' : ''}" data-aura="${a.id}" type="button">
@@ -964,7 +965,7 @@
     }).join('');
 
     // Rooms
-    $('roomGrid').innerHTML = ROOMS.map(r => {
+    $('roomGrid').innerHTML = ROOMS.filter(item => state.ownedRooms.includes(item.id)).map(r => {
       const owned = state.ownedRooms.includes(r.id);
       return `
         <button class="room-card ${state.roomId === r.id ? 'active' : ''}" data-room="${r.id}" type="button">
@@ -977,7 +978,7 @@
     }).join('');
 
     // Room Props
-    $('propGrid').innerHTML = PROPS.map(p => {
+    $('propGrid').innerHTML = PROPS.filter(item => state.ownedProps.includes(item.id)).map(p => {
       const owned = state.ownedProps.includes(p.id);
       const placed = state.placedProps.includes(p.id);
       return `
@@ -991,7 +992,7 @@
     }).join('');
 
     // Pets
-    $('petGrid').innerHTML = PETS.map(p => {
+    $('petGrid').innerHTML = PETS.filter(item => state.ownedPets.includes(item.id)).map(p => {
       const owned = state.ownedPets.includes(p.id);
       const thumb = p.id !== 'none' && ASSETS.pets[p.id] ? `<img src="${ASSETS.pets[p.id]}" alt="${p.name}" />` : '💤';
       return `
@@ -1128,7 +1129,7 @@
       showSpeech(patDir > 0 ? '슈퍼 점프! 360도 빙그르르~!' : '하늘까지 날아갈 것 같아!');
     } else if (zone === 'pet') {
       if (state.petId === 'none') {
-        showToast('먼저 [펫·뽑기] 탭에서 애완동물을 데려와 주세요!');
+        showToast('먼저 [내 펫] 탭에서 애완동물을 데려와 주세요!');
         return;
       }
       pet.vy = -520;
@@ -2483,9 +2484,7 @@
   });
 
   // v2.7.15 (Pillar A): Gacha payment is unified in Market (#/k5) — studio button navigates directly to Market gacha
-  $('btnGacha').addEventListener('click', () => {
-    openMarketForClassicItem('gacha', '', true);
-  });
+
 
   $('btnSound').addEventListener('click', () => {
     state.sound = !state.sound; saveState(); renderUI();

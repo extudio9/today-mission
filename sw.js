@@ -1,4 +1,4 @@
-const CACHE_NAME = 'today-mission-v2.7.18';
+const CACHE_NAME = 'today-mission-v2.7.21-rc4';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -199,14 +199,14 @@ self.addEventListener('install', (event) => {
       await cache.addAll([...CORE_ASSETS, ...STATIC_ASSETS]);
       // Resilient precache for all 77 Season 90 SVGs so a single transient network blip never fails install
       await Promise.allSettled(SEASON90_SVG_ASSETS.map((url) => cache.add(url)));
-    }).then(() => self.skipWaiting())
+    })
   );
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith('today-mission-v') && k !== CACHE_NAME).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
@@ -221,40 +221,17 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Core app shell & intro.html: Network-First with exact offline page match
-  if (req.mode === 'navigate' || isCoreShell(url.pathname)) {
-    event.respondWith(
-      fetch(new Request(req, { cache: 'no-cache' }))
-        .then((res) => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => {
-          if (hit) return hit;
-          if (/\/intro\.html$/i.test(url.pathname)) return caches.match('./intro.html');
-          if (/\/avatar\.html$/i.test(url.pathname)) return caches.match('./avatar.html');
-          return caches.match('./index.html');
-        }))
-    );
-    return;
-  }
-
-  // Static assets (avatar.html, catalog, presets, updates.json, 77 Season 90 SVGs, PNG icons): Stale-While-Revalidate
-  event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((cached) => {
-      const net = fetch(req)
-        .then((res) => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || net;
-    })
-  );
+  const networkFirst = req.mode === 'navigate' || isCoreShell(url.pathname);
+  const cachePromise = caches.open(CACHE_NAME);
+  const cached = cachePromise.then(cache => cache.match(req, { ignoreSearch: true }));
+  const update = fetch(networkFirst ? new Request(req, { cache: 'no-cache' }) : req)
+    .then(async res => {
+      if (res.status === 200 && !(url.pathname.endsWith('.js') && res.headers?.get('content-type')?.includes('text/html'))) {
+        try { await (await cachePromise).put(req, res.clone()); } catch (_) {}
+        return res;
+      }
+      return (await cached) || res;
+    }).catch(async () => (await cached) || Response.error());
+  if (event.waitUntil) event.waitUntil(update.then(() => undefined));
+  event.respondWith(networkFirst ? update : cached.then(hit => hit || update));
 });
